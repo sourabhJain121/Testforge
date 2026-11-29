@@ -329,3 +329,48 @@ def test_provenance_and_exception_classification_10_conditions(tmp_path):
     assert res10["failure_type"] == "IMPORT_ERROR"
     assert res10["has_exec_error"] is True
 
+
+def test_server_job_lifecycle_import_error_status_and_summary():
+    """
+    Verifies that when a pipeline ends with final_hardening_status == 'IMPORT_ERROR',
+    server.py marks the job status as FAILED (never COMPLETED) and blackboard summary
+    reports FAILED state with 0 mutants killed and has_baseline=False.
+    """
+    from server import get_hardening_job_status, JOBS, JOB_LOCK
+    import asyncio
+
+    fake_job_id = "test_import_err_job_42"
+    with JOB_LOCK:
+        JOBS[fake_job_id] = {
+            "job_id": fake_job_id,
+            "status": "FAILED",
+            "error": "Import Error: Target or dependency could not be imported: ModuleNotFoundError: No module named 'flaskr'",
+            "final_state": {
+                "target_module_path": "samples/github_pallets_flask_examples_tutorial_tests_test_auth.py",
+                "final_hardening_status": "IMPORT_ERROR",
+                "termination_reason": "Import Error: Target or dependency could not be imported: ModuleNotFoundError: No module named 'flaskr'",
+                "baseline_tests_generated": 1,
+                "baseline_tests_executed": 0,
+                "baseline_tests_passed": 0,
+                "baseline_tests_failed": 0,
+                "baseline_passed": False,
+                "mutants_generated": 0,
+                "mutants_killed": 0,
+                "terminated": True,
+            }
+        }
+
+    status_resp = asyncio.run(get_hardening_job_status(fake_job_id))
+    bb = status_resp.get("blackboard_summary", {})
+    spaces = bb.get("spaces", {})
+
+    assert status_resp["status"] == "FAILED"
+    assert spaces["ExecutionSpace"]["status_val"] == "FAILED"
+    assert spaces["MutantSpace"]["killed"] == 0
+    assert spaces["MutantSpace"]["score"] == 0.0
+    assert spaces["SuiteSpace"]["has_baseline"] is False
+
+    with JOB_LOCK:
+        JOBS.pop(fake_job_id, None)
+
+

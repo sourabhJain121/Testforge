@@ -2998,11 +2998,102 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
+    const fs = (jobData && jobData.final_state) || (data.metrics) || {};
+    const reportedHardeningStatus = fs.final_hardening_status || (jobData && jobData.final_hardening_status);
+    const isFailureStatus = ['FAILED_BASELINE', 'EXECUTION_ERROR', 'IMPORT_ERROR', 'SYNTAX_ERROR', 'COLLECTION_ERROR', 'INVALID_GENERATED_TEST', 'FAILED'].includes(reportedHardeningStatus);
+    const isFailed = data.status === 'FAILED' ||
+      (jobData && jobData.status === 'FAILED') ||
+      fs.terminated === true ||
+      fs.baseline_passed === false ||
+      isFailureStatus;
+
+    if (isFailed) {
+      state.hardening.status = 'FAILED';
+      state.hardening.isRunning = false;
+      const failureReason = fs.termination_reason || fs.baseline_execution_error || (jobData && jobData.error) || data.detail || 'Target code validation failed.';
+      const failStatusText = reportedHardeningStatus ? reportedHardeningStatus.replace(/_/g, ' ') : 'FAILED';
+
+      if (statusBadge) {
+        statusBadge.textContent = 'FAILED';
+        statusBadge.className = 'badge badge-danger badge-red';
+      }
+      if (cycleInd) {
+        cycleInd.textContent = `Halted: ${failStatusText}`;
+      }
+      if (progressStatusText) {
+        progressStatusText.textContent = `Hardening Failed: ${failureReason}`;
+      }
+      if (dom.hardeningStatusText && dom.hardeningStatusText !== progressStatusText) {
+        dom.hardeningStatusText.textContent = `Hardening Failed: ${failureReason}`;
+      }
+      if (dom.hardeningProgressBar) {
+        dom.hardeningProgressBar.classList.remove('indeterminate');
+        dom.hardeningProgressBar.style.width = '100%';
+        dom.hardeningProgressBar.style.backgroundColor = '#ef4444';
+      }
+      if (dom.hardeningPercentText) {
+        dom.hardeningPercentText.textContent = 'FAILED';
+      }
+
+      // Update SuiteSpace in Blackboard Strip
+      const suiteStatusEl = document.getElementById('bb-suite-status') || dom.bbSuiteSummary || document.getElementById('bb-suite-summary');
+      if (suiteStatusEl) {
+        suiteStatusEl.textContent = `Baseline Failed (${failStatusText})`;
+      }
+
+      // Update MutantSpace in Blackboard Strip
+      if (dom.bbMutantSummary) {
+        dom.bbMutantSummary.textContent = 'Skipped (Baseline Failed)';
+      }
+      if (dom.bbCriticSummary) {
+        dom.bbCriticSummary.textContent = 'Skipped (Baseline Failed)';
+      }
+      if (dom.bbMetricsSummary) {
+        dom.bbMetricsSummary.textContent = 'Terminated at Step 2 (Baseline Validation)';
+      }
+
+      // Baseline KPIs
+      const baseGenVal = fs.baseline_tests_generated != null ? fs.baseline_tests_generated : 1;
+      const baseExecVal = fs.baseline_tests_executed != null ? fs.baseline_tests_executed : 0;
+      const basePassVal = fs.baseline_tests_passed != null ? fs.baseline_tests_passed : 0;
+      const baseFailVal = fs.baseline_tests_failed != null ? fs.baseline_tests_failed : 0;
+
+      if (dom.kpiBaseGen) dom.kpiBaseGen.innerHTML = `<span id="baseline-generated">${baseGenVal}</span>`;
+      if (dom.kpiBaseExec) dom.kpiBaseExec.innerHTML = `<span id="baseline-executed">${baseExecVal}</span>`;
+      if (dom.kpiBasePass) dom.kpiBasePass.innerHTML = `<span id="baseline-passed">${basePassVal}</span>`;
+      if (dom.kpiBaseVerdict) dom.kpiBaseVerdict.innerHTML = '<span id="baseline-verdict" class="badge badge-danger badge-red">FAILED</span>';
+
+      if (dom.kpiFinalStatus) dom.kpiFinalStatus.innerHTML = `<span id="pipeline-final-status"><span class="badge badge-red">${failStatusText}</span></span>`;
+
+      if (dom.hardeningVerdictBanner) {
+        dom.hardeningVerdictBanner.classList.remove('hidden');
+        dom.hardeningVerdictBanner.className = 'verdict-banner failed';
+        dom.hardeningVerdictBanner.innerHTML = `
+          <div class="verdict-content">
+            <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
+              <h3 style="margin: 0;">❌ Hardening Pipeline Failed — ${escapeHtml(failStatusText)}</h3>
+              <div style="display: flex; gap: 0.4rem; font-size: 0.78rem;">
+                <span class="badge badge-red">Baseline: Failed</span>
+                <span class="badge badge-red">Pipeline: Failed</span>
+                <span class="badge badge-amber">Target: Unreached</span>
+              </div>
+            </div>
+            <p style="margin-bottom: 0.4rem; color: #fca5a5; font-weight: 500;">
+              ${escapeHtml(failureReason)}
+            </p>
+            <p style="font-size: 0.82rem; color: #94a3b8; margin: 0;">
+              Pipeline halted at Step 2 (Baseline Validation). Tests could not be verified against clean code or target dependencies were missing. Mutation hardening was skipped to preserve test integrity.
+            </p>
+          </div>
+        `;
+      }
+      return;
+    }
+
     const isTimedOut = data.status === 'TIMED_OUT' || (jobData && (jobData.status === 'TIMED_OUT' || jobData.lifecycle_state === 'TIMED_OUT'));
     state.hardening.status = isTimedOut ? 'TIMED_OUT' : 'COMPLETED';
     state.hardening.isRunning = false;
 
-    const fs = (jobData && jobData.final_state) || (data.metrics) || {};
     const bbSpaces = (jobData && jobData.blackboard_summary && jobData.blackboard_summary.spaces) || {};
     const mutantSpace = bbSpaces.MutantSpace || {};
     const execSpace = bbSpaces.ExecutionSpace || {};
@@ -3703,16 +3794,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
       // 2. SuiteSpace
       const suiteEl = document.getElementById('bb-suite-status') || dom.bbSuiteSummary || document.getElementById('bb-suite-summary');
+      const fs = (job && job.final_state) || {};
+      const reportedHardeningStatus = fs.final_hardening_status || (job && job.final_hardening_status);
+      const isFailureStatus = ['FAILED_BASELINE', 'EXECUTION_ERROR', 'IMPORT_ERROR', 'SYNTAX_ERROR', 'COLLECTION_ERROR', 'INVALID_GENERATED_TEST', 'FAILED'].includes(reportedHardeningStatus);
+      const isJobFailed = activeStage === 'FAILED' ||
+        (job && job.status === 'FAILED') ||
+        fs.terminated === true ||
+        fs.baseline_passed === false ||
+        isFailureStatus;
+
       if (suiteEl) {
-        const isFailed = activeStage === 'FAILED' || (job && job.status === 'FAILED');
-        const isFinal = activeStage === 'FINALIZED' || activeStage === 'FINISHED' || activeStage === 'TIMED_OUT' || (job && (job.status === 'COMPLETED' || job.status === 'TIMED_OUT'));
-        if (isFailed) {
-          const fs = (job && job.final_state) || {};
-          const failCount = fs.baseline_tests_failed != null ? fs.baseline_tests_failed : 1;
-          const execCount = fs.baseline_tests_executed != null ? fs.baseline_tests_executed : failCount;
-          suiteEl.textContent = `Baseline Failed (${failCount}/${execCount} failed)`;
+        const isFinal = !isJobFailed && (activeStage === 'FINALIZED' || activeStage === 'FINISHED' || activeStage === 'TIMED_OUT' || (job && (job.status === 'COMPLETED' || job.status === 'TIMED_OUT')));
+        if (isJobFailed) {
+          const failReason = reportedHardeningStatus ? ` (${reportedHardeningStatus.replace(/_/g, ' ')})` : '';
+          suiteEl.textContent = `Baseline Failed${failReason}`;
         } else if (isFinal) {
-          const fs = (job && job.final_state) || {};
           const baselineRun = fs.baseline_run || {};
           const passedCount = fs.baseline_tests_passed != null
             ? fs.baseline_tests_passed
@@ -3723,8 +3819,6 @@ document.addEventListener('DOMContentLoaded', () => {
           suiteEl.textContent = ss.has_baseline ? `Baseline Active (${ss.provider || 'ADK'})` : 'Synthesizing...';
         }
       }
-
-      const isJobFailed = activeStage === 'FAILED' || (job && job.status === 'FAILED');
 
       // 3. MutantSpace
       if (dom.bbMutantSummary && spaces.MutantSpace) {
@@ -3838,6 +3932,21 @@ document.addEventListener('DOMContentLoaded', () => {
           dom.hardeningProgressBar.classList.add('indeterminate');
           dom.hardeningPercentText.textContent = `Cycle ${cycle}/${maxCycles} • ${lState}`;
           dom.hardeningStatusText.innerHTML = `<span class="badge badge-cyan" style="font-size: 0.72rem; margin-right: 6px;">${escapeHtml(lState)}</span> <span id="hardening-progress-status-text">${escapeHtml(label)}</span>`;
+
+          const fs = (job && job.final_state) || {};
+          const reportedHardeningStatus = fs.final_hardening_status || (job && job.final_hardening_status);
+          const isFailureStatus = ['FAILED_BASELINE', 'EXECUTION_ERROR', 'IMPORT_ERROR', 'SYNTAX_ERROR', 'COLLECTION_ERROR', 'INVALID_GENERATED_TEST', 'FAILED'].includes(reportedHardeningStatus);
+          const isJobFailed = job.status === 'FAILED' ||
+            fs.terminated === true ||
+            fs.baseline_passed === false ||
+            isFailureStatus;
+
+          if (isJobFailed) {
+            clearInterval(state.hardening.pollTimer);
+            finalizeHardeningRun({ status: 'FAILED', job, job_id: jobId });
+            renderHardeningResults(job, 'FAILED');
+            return;
+          }
 
           if (lState === 'FINALIZED' || lState === 'COMPLETED' || job.status === 'COMPLETED' || (job.progress && job.progress.percent >= 100)) {
             clearInterval(state.hardening.pollTimer);
@@ -4233,6 +4342,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const reportedStatus = statusOverride || finalState.final_hardening_status || finalState.hardening_status || 'HARDENED';
 
     // Status formatting with explicit badge classes
+    const isFailureStatus = ['FAILED_BASELINE', 'FAILED', 'EXECUTION_ERROR', 'IMPORT_ERROR', 'SYNTAX_ERROR', 'COLLECTION_ERROR', 'INVALID_GENERATED_TEST'].includes(reportedStatus);
     let statusClass = 'badge';
     let statusDisplay = reportedStatus;
     if (reportedStatus === 'TARGET_ACHIEVED' || (reportedStatus === 'SUCCESS' && finalScore >= targetScore)) {
@@ -4241,9 +4351,9 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (reportedStatus === 'TARGET_SCORE_UNREACHED') {
       statusClass = 'badge badge-amber';
       statusDisplay = 'TARGET UNREACHED';
-    } else if (reportedStatus === 'FAILED_BASELINE' || reportedStatus === 'FAILED' || reportedStatus === 'EXECUTION_ERROR') {
+    } else if (isFailureStatus) {
       statusClass = 'badge badge-red';
-      statusDisplay = reportedStatus === 'EXECUTION_ERROR' ? 'EXECUTION ERROR' : 'BASELINE FAILED';
+      statusDisplay = reportedStatus.replace(/_/g, ' ');
     } else if (reportedStatus === 'CANCELLED') {
       statusClass = 'badge badge-red';
       statusDisplay = 'CANCELLED';
@@ -4253,7 +4363,35 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     dom.kpiFinalStatus.innerHTML = `<span class="${statusClass}">${statusDisplay}</span>`;
 
-    if (!statusOverride) {
+    const isFailedRun = statusOverride === 'FAILED' ||
+      job.status === 'FAILED' ||
+      finalState.terminated === true ||
+      finalState.baseline_passed === false ||
+      isFailureStatus;
+
+    if (isFailedRun) {
+      dom.hardeningVerdictBanner.classList.remove('hidden');
+      dom.hardeningVerdictBanner.className = 'verdict-banner failed';
+      const failureReason = finalState.termination_reason || finalState.baseline_execution_error || job.error || 'Clean target validation failed or dependencies could not be imported.';
+      dom.hardeningVerdictBanner.innerHTML = `
+        <div class="verdict-content">
+          <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
+            <h3 style="margin: 0;">❌ Hardening Pipeline Failed — ${escapeHtml(reportedStatus.replace(/_/g, ' '))}</h3>
+            <div style="display: flex; gap: 0.4rem; font-size: 0.78rem;">
+              <span class="badge badge-red">Baseline: Failed</span>
+              <span class="badge badge-red">Pipeline: Failed</span>
+              <span class="badge badge-amber">Target: Unreached</span>
+            </div>
+          </div>
+          <p style="margin-bottom: 0.4rem; color: #fca5a5; font-weight: 500;">
+            ${escapeHtml(failureReason)}
+          </p>
+          <p style="font-size: 0.82rem; color: #94a3b8; margin: 0;">
+            Pipeline halted at Step 2 (Baseline Validation). Tests could not be verified against clean code or target dependencies were missing. Mutation hardening was skipped to preserve test integrity.
+          </p>
+        </div>
+      `;
+    } else if (!statusOverride) {
       // Hardening Verdict Banner
       dom.hardeningVerdictBanner.classList.remove('hidden');
       const isTargetAchieved = (finalScore >= targetScore && reportedStatus !== 'TARGET_SCORE_UNREACHED') || reportedStatus === 'TARGET_ACHIEVED';
@@ -4297,10 +4435,10 @@ document.addEventListener('DOMContentLoaded', () => {
       fetchHardenedSuiteCode();
     }
 
-    if (reportedStatus === 'TARGET_SCORE_UNREACHED') {
+    if (isFailedRun) {
+      showToast(`Hardening halted: ${reportedStatus.replace(/_/g, ' ')}`, 'error');
+    } else if (reportedStatus === 'TARGET_SCORE_UNREACHED') {
       showToast(`Hardening finished: Target score unreached (${finalScore.toFixed(1)}% vs ${targetScore}% target)`, 'warning');
-    } else if (reportedStatus === 'FAILED_BASELINE') {
-      showToast('Hardening halted: Baseline test failures detected', 'error');
     } else {
       showToast(`Hardening complete! Mutation Score: ${finalScore.toFixed(1)}%`, 'success');
     }

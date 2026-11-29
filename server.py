@@ -1683,7 +1683,17 @@ def _run_orchestration_job(job_id: str, payload: HardeningRunPayload):
                 final_status = getattr(final_state, "final_hardening_status", None) or getattr(final_state, "verdict", None)
                 curr_status = job_record.get("status")
 
-                if final_status in ("EXECUTION_ERROR", "FAILED_BASELINE", "MUTATION_GENERATION_FAILED", "MUTATION_EXECUTION_FAILED", "FAILED"):
+                is_failure = (
+                    final_status in (
+                        "EXECUTION_ERROR", "FAILED_BASELINE", "MUTATION_GENERATION_FAILED",
+                        "MUTATION_EXECUTION_FAILED", "FAILED", "IMPORT_ERROR", "SYNTAX_ERROR",
+                        "COLLECTION_ERROR", "INVALID_GENERATED_TEST"
+                    )
+                    or getattr(final_state, "terminated", False)
+                    or (getattr(final_state, "baseline_passed", True) is False)
+                )
+
+                if is_failure:
                     job_record["status"] = "FAILED"
                     job_record["error"] = getattr(final_state, "termination_reason", "Pipeline execution failure")
                     job_record["lifecycle_state"] = TaskLifecycleState.FAILED.value
@@ -2004,7 +2014,15 @@ async def get_hardening_job_status(job_id: str):
             funcs = fs.get("target_metadata", {}).get("functions", [])
             if not funcs and fs.get("functions"):
                 funcs = fs.get("functions")
-            is_job_failed = job.get("status") == "FAILED" or fs.get("final_hardening_status") in ("FAILED_BASELINE", "EXECUTION_ERROR", "FAILED")
+            is_job_failed = (
+                job.get("status") == "FAILED"
+                or fs.get("final_hardening_status") in (
+                    "FAILED_BASELINE", "EXECUTION_ERROR", "FAILED", "IMPORT_ERROR",
+                    "SYNTAX_ERROR", "COLLECTION_ERROR", "INVALID_GENERATED_TEST"
+                )
+                or fs.get("terminated") is True
+                or fs.get("baseline_passed") is False
+            )
             job["blackboard_summary"] = {
                 "revision": fs.get("revision", 1),
                 "spaces": {
@@ -3569,4 +3587,5 @@ def run_multi_target_benchmark_endpoint(payload: Optional[MultiTargetBenchmarkRu
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=True)
+    reload_flag = os.environ.get("UVICORN_RELOAD", "false").lower() == "true"
+    uvicorn.run("server:app", host="0.0.0.0", port=port, reload=reload_flag, reload_excludes=["samples/*", "qa_artifacts/*", "test_hardened*.py", "*.db", "*.sqlite*"])
