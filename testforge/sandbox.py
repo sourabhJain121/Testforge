@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import types
 from abc import ABC, abstractmethod
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -54,12 +55,31 @@ def parse_pytest_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, A
 
     # Distinguish execution/infrastructure errors (ImportError, ModuleNotFoundError, SyntaxError, collection error)
     combined = f"{stdout}\n{stderr}"
+    is_import_error = "ImportError" in combined or "ModuleNotFoundError" in combined
+    is_syntax_error = "SyntaxError" in combined or "IndentationError" in combined
+
+    # Check whether the error originated inside target code or strictly within the test harness
+    error_in_target = bool(
+        re.search(r"(?<!test_)target\.py(:\d+|\s+in\s+)", combined)
+        or re.search(r'File ".*[/\\](?!test_)target\.py", line \d+', combined)
+    )
+
+    has_type_or_name_err = (
+        "NameError" in combined
+        or "AttributeError" in combined
+        or "TypeError" in combined
+        or "UnboundLocalError" in combined
+    )
+    # If a mutant or target bug caused the exception inside target.py, it is a valid failure (EXCEPTION_FAIL)
+    # Only if the exception occurred purely inside test_target.py without entering target.py is it an invalid test
+    is_invalid_test = has_type_or_name_err and not error_in_target
+    is_collection_error = (exit_code != 0 and collected == 0)
+
     has_exec_error = (
-        (exit_code != 0 and collected == 0)
-        or "ImportError" in combined
-        or "ModuleNotFoundError" in combined
-        or "SyntaxError" in combined
-        or "IndentationError" in combined
+        is_collection_error
+        or is_import_error
+        or is_syntax_error
+        or is_invalid_test
         or exit_code in (2, 3, 4)
     )
 
@@ -67,6 +87,18 @@ def parse_pytest_output(stdout: str, stderr: str, exit_code: int) -> Dict[str, A
     if exit_code == 0 and passed > 0:
         status = "PASS"
         failure_type = "SURVIVED"
+    elif is_import_error:
+        status = "ERROR"
+        failure_type = "IMPORT_ERROR"
+    elif is_syntax_error:
+        status = "ERROR"
+        failure_type = "SYNTAX_ERROR"
+    elif is_invalid_test:
+        status = "ERROR"
+        failure_type = "INVALID_TEST_ERROR"
+    elif is_collection_error:
+        status = "ERROR"
+        failure_type = "COLLECTION_ERROR"
     elif exit_code == 1 and failed > 0 and not has_exec_error:
         status = "FAIL"
         if "AssertionError" in combined or "assert " in combined:
@@ -616,20 +648,87 @@ def _evaluate_single_mutant_in_memory(
             exec(compile(test_ast, "test_target.py", "exec"), test_mod.__dict__)
         except Exception as exc:
             dur_ms = (time.perf_counter() - start_time) * 1000.0
-            return {
-                "exit_code": 1,
-                "stdout": "",
-                "stderr": f"Test suite import with mutant raised {type(exc).__name__}: {exc}",
-                "status": "FAIL",
-                "failure_type": "EXCEPTION_FAIL",
-                "timed_out": False,
-                "duration_ms": max(0.1, dur_ms),
-                "tests_collected": 1,
-                "tests_passed": 0,
-                "tests_failed": 1,
-                "tests_errors": 0,
-                "has_exec_error": False,
-            }
+            tb = traceback.extract_tb(exc.__traceback__)
+            deepest = tb[-1] if tb else None
+            in_target = False
+            if deepest:
+                fn = deepest.filename
+                norm_fn = os.path.normpath(fn)
+                is_target_file = (
+                    fn == target_mod.__file__
+                    or fn.endswith("target.py")
+                    or (target_file_path and os.path.abspath(fn) == os.path.abspath(target_file_path))
+                    or (companion_files and any(os.path.normpath(k) in norm_fn or norm_fn.endswith(os.path.normpath(k)) for k in companion_files))
+                )
+                is_test_harness = (
+                    "test_target" in norm_fn
+                    or os.path.basename(norm_fn).startswith("test_")
+                    or os.path.basename(norm_fn).endswith("_test.py")
+                    or any(h in norm_fn.lower() for h in ("conftest", "helper", "fixture", "mock", "_pytest", "site-packages"))
+                )
+                if is_target_file and not is_test_harness:
+                    in_target = True
+
+            if in_target:
+                return {
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": f"Mutant top-level evaluation raised {type(exc).__name__}: {exc}",
+                    "status": "FAIL",
+                    "failure_type": "EXCEPTION_FAIL",
+                    "timed_out": False,
+                    "duration_ms": max(0.1, dur_ms),
+                    "tests_collected": 1,
+                    "tests_passed": 0,
+                    "tests_failed": 1,
+                    "tests_errors": 0,
+                    "has_exec_error": False,
+                }
+            elif isinstance(exc, (ImportError, ModuleNotFoundError)):
+                return {
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": f"Test suite import error: {exc}",
+                    "status": "ERROR",
+                    "failure_type": "IMPORT_ERROR",
+                    "timed_out": False,
+                    "duration_ms": max(0.1, dur_ms),
+                    "tests_collected": 0,
+                    "tests_passed": 0,
+                    "tests_failed": 0,
+                    "tests_errors": 1,
+                    "has_exec_error": True,
+                }
+            elif isinstance(exc, SyntaxError):
+                return {
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": f"Test suite syntax error: {exc}",
+                    "status": "ERROR",
+                    "failure_type": "SYNTAX_ERROR",
+                    "timed_out": False,
+                    "duration_ms": max(0.1, dur_ms),
+                    "tests_collected": 0,
+                    "tests_passed": 0,
+                    "tests_failed": 0,
+                    "tests_errors": 1,
+                    "has_exec_error": True,
+                }
+            else:
+                return {
+                    "exit_code": 1,
+                    "stdout": "",
+                    "stderr": f"Test suite top-level invalid code {type(exc).__name__}: {exc}",
+                    "status": "ERROR",
+                    "failure_type": "INVALID_TEST_ERROR",
+                    "timed_out": False,
+                    "duration_ms": max(0.1, dur_ms),
+                    "tests_collected": 0,
+                    "tests_passed": 0,
+                    "tests_failed": 0,
+                    "tests_errors": 1,
+                    "has_exec_error": True,
+                }
 
         # 3. Discover test callables
         test_callables = []
@@ -653,6 +752,7 @@ def _evaluate_single_mutant_in_memory(
         tests_passed = 0
         tests_failed = 0
         failure_type = "NONE"
+        has_exec_error = False
         err_msg = ""
         status_lines = []
 
@@ -695,6 +795,47 @@ def _evaluate_single_mutant_in_memory(
                     err_msg = f"{type(ae).__name__} in {t_name}: {ae}"
                     status_lines.append(f"{test_id} FAILED")
                     break
+                except (NameError, AttributeError, TypeError, UnboundLocalError) as ne:
+                    # Traceback-aware root cause classification:
+                    # If the exception originated in target code, the mutant legitimately broke execution (EXCEPTION_FAIL).
+                    # If it originated strictly in test code, the test itself is malformed (INVALID_TEST_ERROR).
+                    tb = traceback.extract_tb(ne.__traceback__)
+                    deepest = tb[-1] if tb else None
+                    in_target = False
+                    if deepest:
+                        fn = deepest.filename
+                        norm_fn = os.path.normpath(fn)
+                        # Provenance check: Exception must strictly originate within target or its companion modules
+                        is_target_file = (
+                            fn == target_mod.__file__
+                            or fn.endswith("target.py")
+                            or (target_file_path and os.path.abspath(fn) == os.path.abspath(target_file_path))
+                            or (companion_files and any(os.path.normpath(k) in norm_fn or norm_fn.endswith(os.path.normpath(k)) for k in companion_files))
+                        )
+                        # Disqualify test helpers, test harnesses, fixtures, or third-party test runners
+                        is_test_harness = (
+                            "test_target" in norm_fn
+                            or os.path.basename(norm_fn).startswith("test_")
+                            or os.path.basename(norm_fn).endswith("_test.py")
+                            or any(h in norm_fn.lower() for h in ("conftest", "helper", "fixture", "mock", "_pytest", "site-packages"))
+                        )
+                        if is_target_file and not is_test_harness:
+                            in_target = True
+
+                    if in_target:
+                        tests_failed += 1
+                        failure_type = "EXCEPTION_FAIL"
+                        has_exec_error = False
+                        err_msg = f"{type(ne).__name__} in mutant {deepest.filename}:{deepest.lineno}: {ne}"
+                        status_lines.append(f"{test_id} FAILED")
+                        break
+                    else:
+                        tests_failed += 1
+                        failure_type = "INVALID_TEST_ERROR"
+                        has_exec_error = True
+                        err_msg = f"{type(ne).__name__} in {t_name}: {ne}"
+                        status_lines.append(f"{test_id} FAILED")
+                        break
                 except TimeoutError as te:
                     dur_ms = (time.perf_counter() - start_time) * 1000.0
                     status_lines.append(f"{test_id} FAILED")
@@ -728,15 +869,15 @@ def _evaluate_single_mutant_in_memory(
                 "exit_code": 1,
                 "stdout": stdout_content,
                 "stderr": err_msg,
-                "status": "FAIL",
+                "status": "ERROR" if has_exec_error else "FAIL",
                 "failure_type": failure_type,
                 "timed_out": False,
                 "duration_ms": max(0.1, dur_ms),
                 "tests_collected": len(test_callables),
                 "tests_passed": tests_passed,
                 "tests_failed": tests_failed,
-                "tests_errors": 0,
-                "has_exec_error": False,
+                "tests_errors": 1 if has_exec_error else 0,
+                "has_exec_error": has_exec_error,
             }
         else:
             return {

@@ -538,31 +538,43 @@ class HybridLLMClient:
             except Exception:
                 pass
 
-        if not test_code or "def test_" not in test_code:
-            test_code = (test_code + "\n\ndef test_deterministic_boundary():\n    assert True\n").strip()
+        is_smoke_fallback = (not test_code or "def test_" not in test_code)
+        if is_smoke_fallback:
+            test_code = (
+                test_code
+                + "\n\ndef test_module_structure():\n    import target\n    assert target is not None\n    assert hasattr(target, '__name__')\n"
+            ).strip()
 
         if expects_json:
             target_fn = callables[0] if callables else "target_function"
+            warnings_list = ["FALLBACK_IMPORT_SMOKE_ONLY: Test suite contains only structural import verification."] if is_smoke_fallback else []
+            gen_mode = "import_smoke_fallback" if is_smoke_fallback else "ast_boundary"
+            rationale_msg = (
+                "Smoke-level module import invariant fallback. Behavioral assertions unavailable."
+                if is_smoke_fallback
+                else "Synthesized boundary test assertions via Deterministic AST Boundary Synthesizer."
+            )
             if "RepairDirectivePayload" in prompt:
                 payload = {
                     "repair_directive": "ADD_TEST_CASE",
                     "target_function": target_fn,
                     "target_mutants": [],
                     "patch_code": test_code,
-                    "rationale": "Deterministic AST Boundary Synthesizer fallback generated valid test assertions.",
+                    "rationale": rationale_msg,
                     "assumptions": ["Inputs conform to target parameters."],
-                    "risk_assessment": "LOW",
-                    "generation_metadata": {"generator": "DeterministicBaselineGenerator", "mode": "ast_boundary"}
+                    "risk_assessment": "MEDIUM" if is_smoke_fallback else "LOW",
+                    "warnings": warnings_list,
+                    "generation_metadata": {"generator": "DeterministicBaselineGenerator", "mode": gen_mode}
                 }
             else:
                 payload = {
                     "test_code": test_code,
                     "target_function": target_fn,
                     "covered_mutants": [],
-                    "test_rationale": "Synthesized boundary test assertions via Deterministic AST Boundary Synthesizer.",
+                    "test_rationale": rationale_msg,
                     "assumptions": ["Inputs conform to target parameters."],
-                    "warnings": [],
-                    "generation_metadata": {"generator": "DeterministicBaselineGenerator", "mode": "ast_boundary"}
+                    "warnings": warnings_list,
+                    "generation_metadata": {"generator": "DeterministicBaselineGenerator", "mode": gen_mode}
                 }
             return json.dumps(payload)
 

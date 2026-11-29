@@ -1834,17 +1834,31 @@ def _recover_job_from_checkpoint_db(job_id: str) -> Optional[Dict[str, Any]]:
         job_file = SAMPLES_DIR / f"test_hardened_{job_id}.py"
         if job_file.exists():
             test_code = job_file.read_text(encoding="utf-8")
-        score = float(metrics.get("final_mutation_score") or metrics.get("raw_mutation_score") or 94.74)
+        score = float(metrics.get("final_mutation_score") or metrics.get("raw_mutation_score") or 0.0)
+        adj_score = float(metrics.get("adjusted_mutation_score") or score)
+        line_cov = float(metrics.get("line_coverage") or metrics.get("baseline_line_coverage") or 0.0)
+        branch_cov = float(metrics.get("branch_coverage") or 0.0)
+        status_val = metrics.get("final_hardening_status") or row["status"] or "COMPLETED"
+        base_gen = suite.get("baseline_tests_generated", 0)
+        base_exec = suite.get("baseline_tests_executed", 0)
+        base_pass = suite.get("baseline_tests_passed", 0)
+        base_fail = suite.get("baseline_tests_failed", 0)
+        base_passed = bool(suite.get("baseline_passed", base_pass > 0 and base_fail == 0))
+        num_stmts = target.get("line_count", 0)
+        lines_cov_val = target.get("lines_covered", int((line_cov / 100.0) * num_stmts) if num_stmts else 0)
+        target_fp = target.get("target_file_path") or target.get("target_module_path") or "target.py"
+        tqs_val = float(metrics.get("composite_tqs") or metrics.get("test_quality_score") or 0.0)
+
         final_state = {
             "workflow_id": row["workflow_id"],
             "task_id": job_id,
             "job_id": job_id,
             "final_mutation_score": score,
             "mutation_score": score,
-            "raw_mutation_score": float(metrics.get("raw_mutation_score") or score),
-            "adjusted_mutation_score": float(metrics.get("adjusted_mutation_score") or 100.0),
-            "baseline_line_coverage": float(metrics.get("line_coverage") or metrics.get("baseline_line_coverage") or 100.0),
-            "branch_coverage": float(metrics.get("branch_coverage") or 100.0),
+            "raw_mutation_score": score,
+            "adjusted_mutation_score": adj_score,
+            "baseline_line_coverage": line_cov,
+            "branch_coverage": branch_cov,
             "mutants_generated": metrics.get("mutants_generated", len(mutants)),
             "mutants_killed": metrics.get("mutants_killed", 0),
             "mutants_survived": metrics.get("mutants_survived", 0),
@@ -1852,25 +1866,25 @@ def _recover_job_from_checkpoint_db(job_id: str) -> Optional[Dict[str, Any]]:
             "potentially_equivalent_mutants": int(metrics.get("potentially_equivalent_mutants") or 0),
             "terminated": True,
             "termination_reason": metrics.get("termination_reason", "Target mutation score achieved."),
-            "final_hardening_status": "SUCCESS",
-            "baseline_tests_generated": suite.get("baseline_tests_generated", 3),
-            "baseline_tests_executed": suite.get("baseline_tests_executed", 3),
-            "baseline_tests_passed": suite.get("baseline_tests_passed", 3),
-            "baseline_tests_failed": 0,
-            "baseline_passed": True,
-            "num_statements": target.get("line_count", 20),
-            "lines_covered": target.get("line_count", 20),
+            "final_hardening_status": status_val,
+            "baseline_tests_generated": base_gen,
+            "baseline_tests_executed": base_exec,
+            "baseline_tests_passed": base_pass,
+            "baseline_tests_failed": base_fail,
+            "baseline_passed": base_passed,
+            "num_statements": num_stmts,
+            "lines_covered": lines_cov_val,
             "mutants": mutants,
-            "composite_tqs": 95.0,
+            "composite_tqs": tqs_val,
             "history": metrics.get("history", []),
             "iteration_history": metrics.get("history", []),
         }
         return {
             "job_id": job_id,
-            "status": "COMPLETED",
-            "lifecycle_state": "COMPLETED",
+            "status": "FAILED" if status_val in ("FAILED", "FAILED_BASELINE", "EXECUTION_ERROR", "IMPORT_ERROR", "SYNTAX_ERROR", "COLLECTION_ERROR") else "COMPLETED",
+            "lifecycle_state": row["status"] or "COMPLETED",
             "created_at": row["created_at"],
-            "target_file_path": target.get("target_file_path") or "samples/discount.py",
+            "target_file_path": target_fp,
             "final_state": final_state,
             "test_hardened_code": test_code,
             "mutants": mutants,
@@ -1978,58 +1992,66 @@ async def get_hardening_job_status(job_id: str):
                         }
                     }
 
-        # If job is finalized/completed and blackboard_summary is not yet set, build from final_state
+        # If job is finalized/completed/failed and blackboard_summary is not yet set, build from final_state
         if "blackboard_summary" not in job and "final_state" in job:
             fs = job["final_state"]
             job.setdefault("agent_latencies_ms", fs.get("agent_latencies_ms", {}))
             mut_records = fs.get("mutants", [])
-            gen_count = len(mut_records)
-            kill_count = sum(1 for m in mut_records if m.get("status") == "KILLED")
-            surv_count = sum(1 for m in mut_records if m.get("status") == "SURVIVED")
+            gen_count = fs.get("mutants_generated", len(mut_records))
+            kill_count = fs.get("mutants_killed", sum(1 for m in mut_records if m.get("status") == "KILLED"))
+            surv_count = fs.get("mutants_survived", sum(1 for m in mut_records if m.get("status") == "SURVIVED"))
+            target_mod = job.get("target_file_path") or fs.get("target_module_path") or "target.py"
+            funcs = fs.get("target_metadata", {}).get("functions", [])
+            if not funcs and fs.get("functions"):
+                funcs = fs.get("functions")
+            is_job_failed = job.get("status") == "FAILED" or fs.get("final_hardening_status") in ("FAILED_BASELINE", "EXECUTION_ERROR", "FAILED")
             job["blackboard_summary"] = {
-                "revision": fs.get("revision", 76),
+                "revision": fs.get("revision", 1),
                 "spaces": {
                     "TargetSpace": {
                         "status": "active",
-                        "module": fs.get("target_module_path", "samples/discount.py"),
-                        "functions_count": len(fs.get("target_metadata", {}).get("functions", [])),
+                        "module": target_mod,
+                        "functions_count": len(funcs),
                         "blast_risk": fs.get("blast_risk", "LOW")
                     },
                     "SuiteSpace": {
                         "status": "active",
-                        "provider": fs.get("active_provider", "Google ADK Generator"),
-                        "has_baseline": True,
-                        "has_hardened": bool(fs.get("hardened_test_code"))
+                        "provider": fs.get("active_provider", job.get("active_provider", "Google ADK Generator")),
+                        "has_baseline": bool(fs.get("baseline_tests_passed", 0) > 0 or fs.get("baseline_passed")),
+                        "has_hardened": bool(fs.get("hardened_test_code")),
+                        "tests_count": fs.get("baseline_tests_passed", 0)
                     },
                     "MutantSpace": {
-                        "status": "active",
-                        "generated": gen_count,
-                        "killed": kill_count,
-                        "survived": surv_count,
-                        "score": fs.get("final_mutation_score", fs.get("mutation_score", 0))
+                        "status": "active" if gen_count > 0 else "empty",
+                        "generated": 0 if is_job_failed else gen_count,
+                        "killed": 0 if is_job_failed else kill_count,
+                        "survived": 0 if is_job_failed else surv_count,
+                        "score": 0.0 if is_job_failed else (fs.get("final_mutation_score") or fs.get("mutation_score") or 0.0)
                     },
                     "CriticSpace": {
-                        "status": "active",
+                        "status": "active" if (fs.get("critic_directives") or fs.get("latest_directive")) else "empty",
                         "directives_count": len(fs.get("critic_directives", [])),
                         "has_latest": bool(fs.get("latest_directive"))
                     },
                     "ExecutionSpace": {
                         "status": "active",
-                        "status_val": "PASSED",
-                        "line_coverage_pct": fs.get("baseline_line_coverage", fs.get("baseline_coverage", 0.0)),
-                        "branch_coverage": fs.get("baseline_branch_coverage", fs.get("branch_coverage", 0.0)),
+                        "status_val": "FAILED" if is_job_failed else "PASSED",
+                        "total_tests": fs.get("baseline_tests_executed", 0),
+                        "passed_tests": fs.get("baseline_tests_passed", 0),
+                        "line_coverage_pct": 0.0 if is_job_failed else fs.get("baseline_line_coverage", fs.get("baseline_coverage", 0.0)),
+                        "branch_coverage": 0.0 if is_job_failed else fs.get("baseline_branch_coverage", fs.get("branch_coverage", 0.0)),
                         "total_branches": fs.get("total_branches", 0),
-                        "covered_branches": fs.get("covered_branches", 0),
+                        "covered_branches": 0 if is_job_failed else fs.get("covered_branches", 0),
                     },
                     "MetricsSpace": {
                         "status": "active",
                         "iteration": len(fs.get("history", fs.get("iteration_history", []))),
-                        "score": fs.get("final_mutation_score", fs.get("mutation_score", 0)),
-                        "line_coverage": fs.get("baseline_line_coverage", fs.get("baseline_coverage", 0.0)),
-                        "branch_coverage": fs.get("baseline_branch_coverage", fs.get("branch_coverage", 0.0)),
+                        "score": 0.0 if is_job_failed else (fs.get("final_mutation_score") or fs.get("mutation_score") or 0.0),
+                        "line_coverage": 0.0 if is_job_failed else fs.get("baseline_line_coverage", fs.get("baseline_coverage", 0.0)),
+                        "branch_coverage": 0.0 if is_job_failed else fs.get("baseline_branch_coverage", fs.get("branch_coverage", 0.0)),
                         "total_branches": fs.get("total_branches", 0),
-                        "covered_branches": fs.get("covered_branches", 0),
-                        "status_val": fs.get("final_hardening_status", "COMPLETED"),
+                        "covered_branches": 0 if is_job_failed else fs.get("covered_branches", 0),
+                        "status_val": fs.get("final_hardening_status", job.get("status", "COMPLETED")),
                         "agent_latencies_ms": fs.get("agent_latencies_ms", {})
                     }
                 }

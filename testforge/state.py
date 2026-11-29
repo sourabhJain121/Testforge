@@ -503,6 +503,8 @@ class TestForgeState(BaseModel):
     baseline_tests_generated: int = 0
     baseline_tests_executed: int = 0
     baseline_passed: bool = False
+    pass1_passed: bool = False
+    repaired_baseline_passed: bool = False
     baseline_tests_passed: int = 0
     baseline_tests_failed: int = 0
     baseline_execution_error: Optional[str] = None

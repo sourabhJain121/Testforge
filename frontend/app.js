@@ -643,8 +643,24 @@ document.addEventListener('DOMContentLoaded', () => {
         state.hardening.status = 'RUNNING';
         setHardeningButtonsState(true);
         pollHardeningJob(savedJobId);
-      } else if (job.final_state || job.status === 'COMPLETED' || job.status === 'TIMED_OUT' || job.status === 'CANCELLED' || (job.test_hardened_code && job.test_hardened_code.trim().length > 0)) {
-        renderHardeningResults(job, (job.status === 'INTERRUPTED' && job.test_hardened_code) ? 'COMPLETED' : job.status);
+      } else if (job.final_state || job.status === 'COMPLETED' || job.status === 'TIMED_OUT' || job.status === 'CANCELLED' || job.status === 'FAILED' || (job.test_hardened_code && job.test_hardened_code.trim().length > 0)) {
+        if (job.status === 'FAILED') {
+          if (dom.hardeningVerdictBanner) {
+            dom.hardeningVerdictBanner.classList.remove('hidden');
+            dom.hardeningVerdictBanner.className = 'verdict-banner failed';
+            dom.hardeningVerdictBanner.innerHTML = `
+              <h3>❌ Hardening Pipeline Failed</h3>
+              <p>${escapeHtml(job.error || (job.final_state && job.final_state.termination_reason) || 'Unknown orchestration error')}</p>
+            `;
+          }
+          if (job.final_state) {
+            renderHardeningResults(job, 'FAILED');
+          } else {
+            updateBlackboardStrip(job, 'FAILED');
+          }
+        } else {
+          renderHardeningResults(job, (job.status === 'INTERRUPTED' && job.test_hardened_code) ? 'COMPLETED' : job.status);
+        }
       }
     } catch (_) {}
   }
@@ -3626,6 +3642,40 @@ document.addEventListener('DOMContentLoaded', () => {
     dom.historyTableBody.innerHTML = '<tr><td colspan="7" class="text-center text-muted">Running multi-agent reflection loops...</td></tr>';
     dom.mutantsTableBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted">Executing AST mutants across sandbox workers...</td></tr>';
     dom.diffCodeDisplay.textContent = '// Unified AST diffs will appear here once execution completes.';
+
+    // Reset Live Blackboard Shared State Partition Strip
+    resetBlackboardStrip();
+  }
+
+  function resetBlackboardStrip() {
+    if (dom.bbStripStage) {
+      dom.bbStripStage.textContent = 'STANDBY';
+      dom.bbStripStage.className = 'badge badge-cyan';
+    }
+    const revisionEl = document.getElementById('blackboard-revision-counter');
+    if (revisionEl) revisionEl.textContent = '0';
+    if (dom.bbStripRevision) dom.bbStripRevision.textContent = 'Revision: 0';
+
+    if (dom.bbTargetSummary) {
+      const activeFile = (state.activeTarget && (state.activeTarget.name || state.activeTarget.filePath))
+        ? (state.activeTarget.name || state.activeTarget.filePath).split('/').pop()
+        : 'target.py';
+      const funcCount = state.activeTarget && state.activeTarget.functions ? state.activeTarget.functions.length : 0;
+      dom.bbTargetSummary.textContent = `${activeFile} (${funcCount} funcs, Risk: LOW)`;
+    }
+    const suiteEl = document.getElementById('bb-suite-status') || dom.bbSuiteSummary || document.getElementById('bb-suite-summary');
+    if (suiteEl) suiteEl.textContent = 'Synthesizing...';
+    if (dom.bbMutantSummary) dom.bbMutantSummary.textContent = 'Waiting for mutants...';
+    if (dom.bbCriticSummary) dom.bbCriticSummary.textContent = 'Waiting...';
+    if (dom.bbMetricsSummary) dom.bbMetricsSummary.textContent = 'Cycle 0 | Score: 0.0%';
+
+    const pills = [dom.bbPillTarget, dom.bbPillSuite, dom.bbPillMutant, dom.bbPillCritic, dom.bbPillMetrics];
+    pills.forEach(p => {
+      if (p) {
+        p.style.borderColor = 'rgba(255, 255, 255, 0.06)';
+        p.style.background = 'rgba(15, 23, 42, 0.7)';
+      }
+    });
   }
 
   // Live Blackboard Partition Strip Hydrator (Improvement B)
@@ -3654,8 +3704,14 @@ document.addEventListener('DOMContentLoaded', () => {
       // 2. SuiteSpace
       const suiteEl = document.getElementById('bb-suite-status') || dom.bbSuiteSummary || document.getElementById('bb-suite-summary');
       if (suiteEl) {
+        const isFailed = activeStage === 'FAILED' || (job && job.status === 'FAILED');
         const isFinal = activeStage === 'FINALIZED' || activeStage === 'FINISHED' || activeStage === 'TIMED_OUT' || (job && (job.status === 'COMPLETED' || job.status === 'TIMED_OUT'));
-        if (isFinal) {
+        if (isFailed) {
+          const fs = (job && job.final_state) || {};
+          const failCount = fs.baseline_tests_failed != null ? fs.baseline_tests_failed : 1;
+          const execCount = fs.baseline_tests_executed != null ? fs.baseline_tests_executed : failCount;
+          suiteEl.textContent = `Baseline Failed (${failCount}/${execCount} failed)`;
+        } else if (isFinal) {
           const fs = (job && job.final_state) || {};
           const baselineRun = fs.baseline_run || {};
           const passedCount = fs.baseline_tests_passed != null
@@ -3668,10 +3724,14 @@ document.addEventListener('DOMContentLoaded', () => {
         }
       }
 
+      const isJobFailed = activeStage === 'FAILED' || (job && job.status === 'FAILED');
+
       // 3. MutantSpace
       if (dom.bbMutantSummary && spaces.MutantSpace) {
         const ms = spaces.MutantSpace;
-        if (ms.generated > 0) {
+        if (isJobFailed) {
+          dom.bbMutantSummary.textContent = 'Not Executed (Baseline Failed)';
+        } else if (ms.generated > 0) {
           dom.bbMutantSummary.textContent = `${ms.killed} Killed / ${ms.generated} Gen (${ms.score}%)`;
         } else {
           dom.bbMutantSummary.textContent = 'Generating AST mutants...';
@@ -3681,13 +3741,21 @@ document.addEventListener('DOMContentLoaded', () => {
       // 4. CriticSpace
       if (dom.bbCriticSummary && spaces.CriticSpace) {
         const cs = spaces.CriticSpace;
-        dom.bbCriticSummary.textContent = cs.directives_count > 0 ? `${cs.directives_count} Directives active` : 'Analyzing diffs...';
+        if (isJobFailed) {
+          dom.bbCriticSummary.textContent = 'Skipped (Baseline Failed)';
+        } else {
+          dom.bbCriticSummary.textContent = cs.directives_count > 0 ? `${cs.directives_count} Directives active` : 'Analyzing diffs...';
+        }
       }
 
       // 5. MetricsSpace
       if (dom.bbMetricsSummary && spaces.MetricsSpace) {
         const ms = spaces.MetricsSpace;
-        dom.bbMetricsSummary.textContent = `Cycle ${ms.iteration || 1} | Score: ${ms.score ?? 0}%`;
+        if (isJobFailed) {
+          dom.bbMetricsSummary.textContent = 'Terminated at Step 2 (Baseline Validation)';
+        } else {
+          dom.bbMetricsSummary.textContent = `Cycle ${ms.iteration || 1} | Score: ${ms.score ?? 0}%`;
+        }
       }
 
       // 6. Update Dual-Framework Agent Latencies
@@ -3701,11 +3769,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (dom.bbStripStage) {
+      const isFailed = (job && job.status === 'FAILED') || activeStage === 'FAILED';
       const isTimedOut = (job && job.status === 'TIMED_OUT') || activeStage === 'TIMED_OUT';
       const isCompleted = (job && job.status === 'COMPLETED') || activeStage === 'FINALIZED';
-      const stageText = isTimedOut ? 'TIMED_OUT' : (activeStage || (isCompleted ? 'FINALIZED' : (job.lifecycle_state || 'STANDBY')));
+      const stageText = isFailed ? 'FAILED' : (isTimedOut ? 'TIMED_OUT' : (activeStage || (isCompleted ? 'FINALIZED' : (job.lifecycle_state || 'STANDBY'))));
       dom.bbStripStage.textContent = stageText;
-      dom.bbStripStage.className = `badge ${isCompleted ? 'badge-green' : (isTimedOut ? 'badge-amber' : 'badge-cyan')}`;
+      dom.bbStripStage.className = `badge ${isCompleted ? 'badge-green' : (isFailed ? 'badge-red' : (isTimedOut ? 'badge-amber' : 'badge-cyan'))}`;
     }
 
     // Highlight the active space card
@@ -3832,6 +3901,13 @@ document.addEventListener('DOMContentLoaded', () => {
             <p>${escapeHtml(job.error || 'Unknown orchestration error')}</p>
           `;
           showToast(`Pipeline execution failed: ${job.error}`, 'error');
+
+          // Render actual failed execution metrics and sync blackboard partition strip
+          if (job.final_state) {
+            renderHardeningResults(job, 'FAILED');
+          } else {
+            updateBlackboardStrip(job, 'FAILED');
+          }
         } else if (job.status === 'INTERRUPTED') {
           // Never overwrite a completed/finalized run with "Process Interrupted"
           const isCompleted = (
@@ -3951,7 +4027,7 @@ document.addEventListener('DOMContentLoaded', () => {
     fetchTelemetry();
 
     // Update Live Blackboard Partition Strip with finalized snapshot (Improvement B)
-    updateBlackboardStrip(job, 'FINALIZED');
+    updateBlackboardStrip(job, statusOverride || 'FINALIZED');
 
     // ROW 1: Baseline Execution
     const baseline = finalState.baseline_run || {};
@@ -3979,35 +4055,53 @@ document.addEventListener('DOMContentLoaded', () => {
     const iterList = finalState.history || finalState.iteration_history || [];
     const lastIter = iterList.length > 0 ? iterList[iterList.length - 1] : null;
 
-    const totalLines = state.activeTarget.lineCount || finalState.num_statements || 1;
-    const covPct = (finalState.baseline_line_coverage != null && finalState.baseline_line_coverage > 0)
-      ? finalState.baseline_line_coverage
-      : (lastIter && (lastIter.line_coverage_pct != null || lastIter.line_coverage != null)
-        ? (lastIter.line_coverage_pct != null ? lastIter.line_coverage_pct : lastIter.line_coverage)
-        : (finalState.baseline_coverage || (job && job.baseline_line_coverage) || 100.0));
-    const linesCovered = finalState.lines_covered != null
+    const isFailedRun = statusOverride === 'FAILED'
+      || finalState.final_hardening_status === 'FAILED_BASELINE'
+      || finalState.final_hardening_status === 'EXECUTION_ERROR'
+      || finalState.final_hardening_status === 'IMPORT_ERROR'
+      || finalState.final_hardening_status === 'SYNTAX_ERROR'
+      || finalState.final_hardening_status === 'COLLECTION_ERROR'
+      || finalState.final_hardening_status === 'INVALID_GENERATED_TEST';
+    const totalLines = state.activeTarget.lineCount || finalState.num_statements || 0;
+    const covPct = isFailedRun
+      ? null
+      : ((finalState.baseline_line_coverage != null && finalState.baseline_line_coverage > 0)
+        ? finalState.baseline_line_coverage
+        : (lastIter && (lastIter.line_coverage_pct != null || lastIter.line_coverage != null)
+          ? (lastIter.line_coverage_pct != null ? lastIter.line_coverage_pct : lastIter.line_coverage)
+          : (finalState.baseline_coverage || (job && job.baseline_line_coverage) || 0.0)));
+    const linesCovered = isFailedRun ? 0 : (finalState.lines_covered != null
       ? finalState.lines_covered
-      : Math.round((covPct / 100) * totalLines);
+      : Math.round(((covPct || 0) / 100) * totalLines));
 
-    if (dom.kpiLinesCov) dom.kpiLinesCov.innerHTML = `<span id="lines-covered">${linesCovered} / ${finalState.num_statements || totalLines}</span>`;
-    if (dom.kpiCovPct) dom.kpiCovPct.innerHTML = `<span id="line-coverage-pct">${covPct.toFixed(1)}%</span>`;
+    const totalDisplayLines = finalState.num_statements || totalLines;
+    if (dom.kpiLinesCov) dom.kpiLinesCov.innerHTML = isFailedRun
+      ? `<span id="lines-covered">0 / ${totalDisplayLines} (Not Measured)</span>`
+      : `<span id="lines-covered">${linesCovered} / ${totalDisplayLines}</span>`;
+    if (dom.kpiCovPct) dom.kpiCovPct.innerHTML = isFailedRun
+      ? `<span id="line-coverage-pct">N/A</span>`
+      : `<span id="line-coverage-pct">${covPct != null ? covPct.toFixed(1) + '%' : 'N/A'}</span>`;
 
     // Branch Coverage Analysis (GAP-003)
-    const branchPct = finalState.branch_coverage != null
-      ? finalState.branch_coverage
-      : (finalState.branch_coverage_pct != null
-        ? finalState.branch_coverage_pct
-        : (lastIter && lastIter.branch_coverage_pct != null ? lastIter.branch_coverage_pct : 0.0));
-    const coveredBranches = finalState.covered_branches != null
+    const branchPct = isFailedRun
+      ? null
+      : (finalState.branch_coverage != null
+        ? finalState.branch_coverage
+        : (finalState.branch_coverage_pct != null
+          ? finalState.branch_coverage_pct
+          : (lastIter && lastIter.branch_coverage_pct != null ? lastIter.branch_coverage_pct : null)));
+    const coveredBranches = isFailedRun ? 0 : (finalState.covered_branches != null
       ? finalState.covered_branches
-      : (lastIter && lastIter.covered_branches != null ? lastIter.covered_branches : 0);
+      : (lastIter && lastIter.covered_branches != null ? lastIter.covered_branches : 0));
     const totalBranches = finalState.total_branches != null
       ? finalState.total_branches
       : (lastIter && lastIter.total_branches != null ? lastIter.total_branches : 0);
     const missingBranches = finalState.missing_branches || (lastIter ? lastIter.missing_branches : []) || [];
 
     if (dom.kpiBranchPct) {
-      dom.kpiBranchPct.innerHTML = `<span id="branch-coverage-pct">${Number(branchPct).toFixed(1)}%</span>`;
+      dom.kpiBranchPct.innerHTML = isFailedRun
+        ? `<span id="branch-coverage-pct">N/A</span>`
+        : `<span id="branch-coverage-pct">${branchPct != null ? Number(branchPct).toFixed(1) + '%' : 'N/A'}</span>`;
     }
     if (dom.kpiBranchSub) {
       dom.kpiBranchSub.textContent = `${coveredBranches} / ${totalBranches} Arcs`;
@@ -4055,12 +4149,19 @@ document.addEventListener('DOMContentLoaded', () => {
         : (lastIter ? (lastIter.mutation_score != null ? lastIter.mutation_score : (lastIter.raw_mutation_score || 0)) : 0));
     const targetScore = state.settings.targetMutationScore || 85.0;
     if (dom.kpiMutScore) {
-      dom.kpiMutScore.innerHTML = `<span id="final-mutation-score"><span id="mutation-score-value">${finalScore.toFixed(1)}%</span></span> <span style="font-size: 0.72rem; color: #94a3b8; display: block;">Target: ${targetScore}%</span>`;
+      dom.kpiMutScore.innerHTML = isFailedRun
+        ? `<span id="final-mutation-score"><span id="mutation-score-value">N/A</span></span> <span style="font-size: 0.72rem; color: #94a3b8; display: block;">Not Executed</span>`
+        : `<span id="final-mutation-score"><span id="mutation-score-value">${finalScore.toFixed(1)}%</span></span> <span style="font-size: 0.72rem; color: #94a3b8; display: block;">Target: ${targetScore}%</span>`;
     }
     const statusBadge = document.getElementById('hardening-status-badge');
     if (statusBadge) {
-      statusBadge.textContent = 'COMPLETED';
-      statusBadge.className = 'badge badge-green';
+      if (isFailedRun) {
+        statusBadge.textContent = 'FAILED';
+        statusBadge.className = 'badge badge-red';
+      } else {
+        statusBadge.textContent = 'COMPLETED';
+        statusBadge.className = 'badge badge-green';
+      }
     }
 
     // Calibrated TQS Breakdown
@@ -4140,9 +4241,9 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (reportedStatus === 'TARGET_SCORE_UNREACHED') {
       statusClass = 'badge badge-amber';
       statusDisplay = 'TARGET UNREACHED';
-    } else if (reportedStatus === 'FAILED_BASELINE') {
+    } else if (reportedStatus === 'FAILED_BASELINE' || reportedStatus === 'FAILED' || reportedStatus === 'EXECUTION_ERROR') {
       statusClass = 'badge badge-red';
-      statusDisplay = 'BASELINE FAILED';
+      statusDisplay = reportedStatus === 'EXECUTION_ERROR' ? 'EXECUTION ERROR' : 'BASELINE FAILED';
     } else if (reportedStatus === 'CANCELLED') {
       statusClass = 'badge badge-red';
       statusDisplay = 'CANCELLED';

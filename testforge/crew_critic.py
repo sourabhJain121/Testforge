@@ -192,6 +192,22 @@ class TestQualityAnalyzer:
                         })
                         continue
 
+                # Tautology: assert x is None or x is not None
+                if isinstance(test_expr, ast.BoolOp) and isinstance(test_expr.op, ast.Or):
+                    dumps = [ast.dump(v) for v in test_expr.values]
+                    has_is_none = any("IsNot" not in d and "None" in d for d in dumps)
+                    has_is_not_none = any("IsNot" in d and "None" in d for d in dumps)
+                    if has_is_none and has_is_not_none:
+                        findings.append({
+                            "category": "TAUTOLOGY",
+                            "test_name": fn.name,
+                            "line_number": line_no,
+                            "severity": "HIGH",
+                            "description": f"Function '{fn.name}' contains tautological 'assert ... is None or ... is not None'.",
+                            "recommendation": f"Replace tautology in '{fn.name}' with deterministic assertion on expected value or side effect."
+                        })
+                        continue
+
                 # Tautology: assert x == x or 1 == 1
                 if isinstance(test_expr, ast.Compare):
                     if len(test_expr.ops) == 1 and isinstance(test_expr.ops[0], (ast.Eq, ast.Is)):

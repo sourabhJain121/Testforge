@@ -1693,7 +1693,11 @@ class TestForgeOrchestrator:
             self.agent_latencies_ms["SandboxExecutionEngine"] = round(exec_res.duration_seconds * 1000.0, 2)
             self.blackboard.update_metrics_space(agent_latencies_ms=dict(self.agent_latencies_ms))
 
-            if baseline_exec["status"] != "PASS" or baseline_exec.get("tests_passed", 0) == 0:
+            if baseline_exec["status"] == "PASS" and baseline_exec.get("tests_passed", 0) > 0 and not baseline_exec.get("has_exec_error"):
+                self.state.pass1_passed = True
+                final_check = baseline_exec
+            else:
+                self.state.pass1_passed = False
                 self.check_cancellation_or_timeout()
                 console.print(f"[red][!] Initial generated tests failed against clean code:[/red]\n{baseline_exec.get('stderr') or baseline_exec.get('stdout')}")
                 self.logger.log_event("BASELINE_FAILURE", baseline_exec)
@@ -1739,7 +1743,10 @@ class TestForgeOrchestrator:
                     "tests_failed": recheck_res.failed_tests,
                     "tests_errors": recheck_res.error_tests,
                 }
-                if recheck["status"] != "PASS" or recheck.get("tests_passed", 0) == 0:
+                if recheck["status"] == "PASS" and recheck.get("tests_passed", 0) > 0 and not recheck.get("has_exec_error"):
+                    final_check = recheck
+                    self.state.repaired_baseline_passed = True
+                else:
                     self.check_cancellation_or_timeout()
                     console.print("[yellow][!] Self-repaired tests failed clean target check. Engaging deterministic AST synthesis...[/yellow]")
                     from testforge.agents import CodeSanitizer, extract_function_signatures
@@ -1787,10 +1794,8 @@ class TestForgeOrchestrator:
                         "tests_failed": final_check_res.failed_tests,
                         "tests_errors": final_check_res.error_tests,
                     }
-                else:
-                    final_check = recheck
-            else:
-                final_check = baseline_exec
+                    if final_check.get("status") == "PASS" and final_check.get("tests_passed", 0) > 0 and not final_check.get("has_exec_error"):
+                        self.state.repaired_baseline_passed = True
 
             self.check_cancellation_or_timeout()
 
@@ -1813,36 +1818,64 @@ class TestForgeOrchestrator:
                 self.state.terminated = True
                 self.state.final_mutation_score = None
 
-                # CASE 1: Tests generated, but NOT executed (collected == 0 or execution error)
-                if (tests_gen > 0 and tests_collected == 0) or has_exec_error:
+                clean_err = re.sub(r"\x1b\[[0-9;]*m", "", raw_err)
+                err_lines = [l.strip() for l in clean_err.splitlines() if l.strip()]
+                last_err = ""
+                for line in reversed(err_lines):
+                    if any(k in line for k in ["Error:", "Exception:", "ModuleNotFoundError", "SyntaxError", "ImportError"]):
+                        last_err = line
+                        break
+                if not last_err and err_lines:
+                    last_err = err_lines[-1]
+
+                # Case-specific execution and error classification
+                if (tests_gen > 0 and tests_collected == 0) or "COLLECTION_ERROR" in str(final_check):
+                    self.state.baseline_tests_executed = 0
+                    self.state.baseline_tests_passed = 0
+                    self.state.baseline_tests_failed = 0
+                    self.state.execution_errors = 1
+                    self.state.final_hardening_status = "COLLECTION_ERROR"
+                    self.state.baseline_execution_error = raw_err.strip() or f"Pytest collected 0 items from {tests_gen} generated tests."
+                    self.state.termination_reason = f"Collection Error: No test cases could be collected by Pytest: {last_err or 'Empty test collection'}"
+                elif "ModuleNotFoundError" in raw_err or "ImportError" in raw_err or final_check.get("failure_type") == "IMPORT_ERROR":
+                    self.state.baseline_tests_executed = 0
+                    self.state.baseline_tests_passed = 0
+                    self.state.baseline_tests_failed = 0
+                    self.state.execution_errors = 1
+                    self.state.final_hardening_status = "IMPORT_ERROR"
+                    self.state.baseline_execution_error = raw_err.strip()
+                    self.state.termination_reason = f"Import Error: Target or dependency could not be imported: {last_err}"
+                elif "SyntaxError" in raw_err or "IndentationError" in raw_err or final_check.get("failure_type") == "SYNTAX_ERROR":
+                    self.state.baseline_tests_executed = 0
+                    self.state.baseline_tests_passed = 0
+                    self.state.baseline_tests_failed = 0
+                    self.state.execution_errors = 1
+                    self.state.final_hardening_status = "SYNTAX_ERROR"
+                    self.state.baseline_execution_error = raw_err.strip()
+                    self.state.termination_reason = f"Syntax Error: Code syntax compilation failed: {last_err}"
+                elif "NameError" in raw_err or "AttributeError" in raw_err or final_check.get("failure_type") == "INVALID_TEST_ERROR":
+                    self.state.baseline_tests_executed = 0
+                    self.state.baseline_tests_passed = 0
+                    self.state.baseline_tests_failed = 0
+                    self.state.execution_errors = 1
+                    self.state.final_hardening_status = "INVALID_GENERATED_TEST"
+                    self.state.baseline_execution_error = raw_err.strip()
+                    self.state.termination_reason = f"Invalid Generated Test: Generated assertions referenced undefined symbols: {last_err}"
+                elif has_exec_error:
                     self.state.baseline_tests_executed = 0
                     self.state.baseline_tests_passed = 0
                     self.state.baseline_tests_failed = 0
                     self.state.execution_errors = tests_errors if tests_errors > 0 else 1
-                    self.state.baseline_execution_error = raw_err.strip() or "Pytest failed to execute generated tests in sandbox."
-
-                    clean_err = re.sub(r"\x1b\[[0-9;]*m", "", raw_err)
-                    err_lines = [l.strip() for l in clean_err.splitlines() if l.strip()]
-                    last_err = ""
-                    for line in reversed(err_lines):
-                        if any(k in line for k in ["Error:", "Exception:", "ModuleNotFoundError", "SyntaxError", "ImportError"]):
-                            last_err = line
-                            break
-                    if not last_err and err_lines:
-                        last_err = err_lines[-1]
-
                     self.state.final_hardening_status = "EXECUTION_ERROR"
-                    self.state.termination_reason = f"Execution Error: Tests generated ({tests_gen}) could not be executed by Pytest: {last_err or 'Execution/Collection error'}"
-                    console.print(f"[red][!] CRITICAL: {self.state.termination_reason}[/red]")
-                    self._sync_lifecycle(TaskLifecycleState.FAILED, reason=self.state.termination_reason)
-
-                # CASE 2: Tests executed, but failed assertions against clean code
+                    self.state.baseline_execution_error = raw_err.strip() or "Pytest failed to execute generated tests in sandbox."
+                    self.state.termination_reason = f"Execution Error: Tests generated ({tests_gen}) could not be executed: {last_err}"
                 else:
                     self.state.final_hardening_status = "FAILED_BASELINE"
                     self.state.baseline_execution_error = raw_err.strip() or f"{tests_failed}/{tests_collected} tests failed against clean code."
                     self.state.termination_reason = f"Baseline validation failed: {tests_failed}/{tests_collected} tests failed against clean target code."
-                    console.print(f"[red][!] CRITICAL: {self.state.termination_reason}[/red]")
-                    self._sync_lifecycle(TaskLifecycleState.FAILED, reason=self.state.termination_reason)
+
+                console.print(f"[red][!] CRITICAL: {self.state.termination_reason}[/red]")
+                self._sync_lifecycle(TaskLifecycleState.FAILED, reason=self.state.termination_reason)
 
                 self.blackboard.update_suite_space(
                     baseline_tests_generated=self.state.baseline_tests_generated,
@@ -1853,12 +1886,35 @@ class TestForgeOrchestrator:
                     baseline_execution_error=self.state.baseline_execution_error,
                     baseline_tests_errors=self.state.execution_errors,
                 )
+                self.blackboard.update_mutant_space(
+                    mutants_generated=0,
+                    mutants_executed=0,
+                    mutants_killed=0,
+                    mutants_survived=0,
+                    current_mutation_score=0.0,
+                    raw_mutation_score=0.0,
+                    adjusted_mutation_score=0.0,
+                )
+                self.blackboard.update_execution_space(
+                    status="FAILED",
+                    total_tests=self.state.baseline_tests_executed,
+                    passed_tests=self.state.baseline_tests_passed,
+                    failed_tests=self.state.baseline_tests_failed,
+                    line_coverage_pct=0.0,
+                    branch_coverage=0.0,
+                    total_branches=0,
+                    covered_branches=0,
+                )
                 self.blackboard.update_metrics_space(
                     terminated=self.state.terminated,
                     termination_reason=self.state.termination_reason,
                     final_hardening_status=self.state.final_hardening_status,
                     execution_errors=self.state.execution_errors,
                     baseline_execution_error=self.state.baseline_execution_error,
+                    baseline_line_coverage=0.0,
+                    branch_coverage=0.0,
+                    total_branches=0,
+                    covered_branches=0,
                     current_mutation_score=None,
                     raw_mutation_score=None,
                     adjusted_mutation_score=None,
