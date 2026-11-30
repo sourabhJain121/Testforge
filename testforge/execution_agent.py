@@ -300,6 +300,7 @@ class TestExecutionAgent:
         job_id: Optional[str] = None,
         workflow_id: Optional[str] = None,
         cancel_event: Optional[Any] = None,
+        companion_files: Optional[Dict[str, str]] = None,
     ) -> TestExecutionPayload:
         """
         Executes the provided test suite against the target code in an isolated subprocess.
@@ -354,12 +355,14 @@ class TestExecutionAgent:
 
         # Delegate execution to isolated subprocess sandbox
         runner = self.sandbox_runner
-        if effective_timeout != runner.timeout:
+        active_comps = companion_files if companion_files is not None else runner.companion_files
+        if effective_timeout != runner.timeout or companion_files is not None:
             runner = ParallelSandboxRunner(
                 timeout_seconds=effective_timeout,
                 max_workers=runner.max_workers,
                 cancel_event=cancel_event or runner.cancel_event,
                 target_file_path=target_file_path or runner.target_file_path,
+                companion_files=active_comps,
             )
 
         run_result = runner.run_single(
@@ -463,6 +466,8 @@ class TestExecutionAgent:
         cancel_event: Optional[Any] = None,
         job_id: Optional[str] = None,
         workflow_id: Optional[str] = None,
+        companion_files: Optional[Dict[str, str]] = None,
+        target_file_path: Optional[str] = None,
     ) -> List[MutantRecord]:
         """
         Coordinates parallel mutation testing in isolated worker processes.
@@ -485,7 +490,19 @@ class TestExecutionAgent:
                 }
             ))
 
-        evaluated_mutants = self.sandbox_runner.evaluate_mutants_parallel(
+        runner = self.sandbox_runner
+        active_comps = companion_files if companion_files is not None else getattr(runner, "companion_files", None)
+        active_tfp = target_file_path or getattr(runner, "target_file_path", None)
+        if companion_files is not None or target_file_path is not None:
+            runner = ParallelSandboxRunner(
+                timeout_seconds=runner.timeout,
+                max_workers=runner.max_workers,
+                cancel_event=cancel_event or runner.cancel_event,
+                target_file_path=active_tfp,
+                companion_files=active_comps,
+            )
+
+        evaluated_mutants = runner.evaluate_mutants_parallel(
             test_code=test_code,
             mutants=mutants,
             baseline_passed=baseline_passed,

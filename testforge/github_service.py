@@ -272,6 +272,10 @@ class GitHubRepoService:
         self.max_files = max_files
         self.max_file_size_bytes = max_file_size_bytes
         self.max_total_bytes = max_total_bytes
+        # Discovery caches are optional for a direct file ingestion, but companion
+        # resolution always consults this mapping.  Keep it available for both
+        # entry points so a cache miss cannot abort the whole companion scan.
+        self._tree_cache: Dict[str, List[DiscoveredFile]] = {}
 
     # ----------------------------------------------------------------------
     # HTTP Dispatcher (Safe & Target-Constrained)
@@ -550,6 +554,11 @@ class GitHubRepoService:
                 content = decoded_bytes.decode("utf-8", errors="replace")
         except PayloadTooLargeError:
             raise
+        except (FileNotFoundError, PermissionError, ValueError):
+            # A definitive GitHub response must not trigger a slow raw-content
+            # retry.  In particular, companion discovery intentionally probes
+            # a small set of possible local paths and expects some 404s.
+            raise
         except Exception as contents_err:
             logger.warning(
                 f"Contents API failed for {clean_path} ({contents_err}); attempting raw fallback."
@@ -638,16 +647,65 @@ class GitHubRepoService:
         dest_file.write_text(content, encoding="utf-8")
 
         # Scan for sibling package dependencies and auto-fetch companion files
+        companion_files_map: Dict[str, str] = {}
         try:
             tree = ast.parse(fetched.content)
             sibling_names = set()
+            # Absolute imports are normally third-party dependencies, but a
+            # repository can also expose a local package from a conventional
+            # ``src/`` directory (for example Flask's celery example imports
+            # ``task_app`` from ``examples/celery/src/task_app``).  Retain the
+            # top-level names and only treat them as local if one of the safe,
+            # exact repository paths below actually exists.
+            absolute_import_names: Set[str] = set()
+            parent_dir = Path(file_path).parent
+            pkg_name = parent_dir.name if str(parent_dir) != "." else ""
+            clean_repo_pkg = re.sub(r"[^\w]", "", repo)
+
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
-                    if node.level and node.level > 0 and node.module:
+                    if node.level and node.level > 0:
+                        if node.module:
+                            parts = node.module.split(".")
+                            sibling_names.add(parts[0])
+                        else:
+                            for alias in node.names:
+                                sibling_names.add(alias.name.split(".")[0])
+                    elif node.module:
                         parts = node.module.split(".")
-                        sibling_names.add(parts[0])
-            parent_dir = Path(file_path).parent
+                        absolute_import_names.add(parts[0])
+                        if pkg_name and parts[0] == pkg_name:
+                            if len(parts) > 1:
+                                sibling_names.add(parts[1])
+                            else:
+                                for alias in node.names:
+                                    sibling_names.add(alias.name.split(".")[0])
+                        elif parts[0] in (clean_repo_pkg, clean_repo):
+                            if len(parts) > 1:
+                                sibling_names.add(parts[-1])
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        absolute_import_names.add(parts[0])
+                        if pkg_name and parts[0] == pkg_name and len(parts) > 1:
+                            sibling_names.add(parts[1])
+
+            # If target is __init__.py, check any sibling Python files discovered in the repository tree
+            cache_key = f"{owner}/{repo}@{commit_sha}"
+            tree_entries = self._tree_cache.get(cache_key) or []
+            if Path(file_path).name == "__init__.py" and tree_entries:
+                p_str = str(parent_dir).replace("\\", "/")
+                prefix = f"{p_str}/" if p_str != "." else ""
+                for entry in tree_entries:
+                    ep = entry.path.replace("\\", "/")
+                    if ep.startswith(prefix) and ep != file_path and ep.endswith(".py"):
+                        sub_rel = ep[len(prefix):]
+                        if "/" not in sub_rel:
+                            sibling_names.add(os.path.splitext(sub_rel)[0])
+
             for sib in sibling_names:
+                if not sib or sib == "__init__":
+                    continue
                 sib_path = f"{parent_dir}/{sib}.py" if str(parent_dir) != "." else f"{sib}.py"
                 try:
                     sib_fetched = self.fetch_file_content(owner, repo, commit_sha, sib_path)
@@ -661,7 +719,114 @@ class GitHubRepoService:
                         direct_sib = out_path / f"{sib}.py"
                         if not direct_sib.exists():
                             direct_sib.write_text(clean_sib_content, encoding="utf-8")
+                        companion_files_map[f"{sib}.py"] = clean_sib_content
+                        if pkg_name:
+                            companion_files_map[f"{pkg_name}/{sib}.py"] = clean_sib_content
                 except Exception:
+                    pass
+
+            def _add_local_package_file(candidate_path: str, sandbox_path: str) -> Optional[str]:
+                """Fetch one bounded, repository-local companion if it exists."""
+                try:
+                    candidate = self.fetch_file_content(owner, repo, commit_sha, candidate_path)
+                except (FileNotFoundError, RuntimeError, ValueError, KeyError):
+                    return None
+                # These files are materialized beneath their original package
+                # name in the isolated sandbox.  Preserve relative imports
+                # (``from . import views``) so Python resolves them against
+                # that package.  Rewriting a src-layout package to
+                # ``from src.package ...`` creates a non-existent top-level
+                # ``src`` module and breaks baseline collection.
+                companion_files_map[sandbox_path] = candidate.content
+                return candidate.content
+
+            def _add_relative_package_dependencies(
+                repository_package_path: str,
+                sandbox_package_path: str,
+                source: str,
+                visited: Set[str],
+            ) -> None:
+                """Recursively materialize package-local relative imports.
+
+                The traversal is source-driven and bounded by the files that
+                actually appear in relative-import statements; it never walks
+                arbitrary repository directories.
+                """
+                try:
+                    package_tree = ast.parse(source)
+                except SyntaxError:
+                    return
+                for package_node in ast.walk(package_tree):
+                    if not isinstance(package_node, ast.ImportFrom) or not package_node.level:
+                        continue
+                    repo_base = Path(repository_package_path)
+                    sandbox_base = Path(sandbox_package_path)
+                    for _ in range(max(package_node.level - 1, 0)):
+                        repo_base = repo_base.parent
+                        sandbox_base = sandbox_base.parent
+                    module_parts = [p for p in (package_node.module or "").split(".") if p]
+                    relative_names = module_parts or [a.name.split(".")[0] for a in package_node.names]
+                    for relative_name in relative_names:
+                        repo_file = (repo_base / f"{relative_name}.py").as_posix()
+                        sandbox_file = (sandbox_base / f"{relative_name}.py").as_posix()
+                        if repo_file in visited:
+                            continue
+                        visited.add(repo_file)
+                        child_source = _add_local_package_file(repo_file, sandbox_file)
+                        if child_source is not None:
+                            _add_relative_package_dependencies(
+                                str(repo_base), str(sandbox_base), child_source, visited
+                            )
+
+            # Resolve local absolute imports.  This deliberately probes only
+            # four exact paths per imported name, never arbitrary repository
+            # paths: sibling module/package and their conventional src-layout
+            # counterparts.  Failed probes are normal for installed packages.
+            for import_name in absolute_import_names:
+                if not import_name or import_name in {"__future__", "typing"}:
+                    continue
+                source_root = str(parent_dir).replace("\\", "/")
+                source_root = "" if source_root == "." else source_root.strip("/")
+                prefixes = [source_root]
+                if source_root:
+                    prefixes.append(f"{source_root}/src")
+                else:
+                    prefixes.append("src")
+                for prefix in prefixes:
+                    prefix_with_slash = f"{prefix}/" if prefix else ""
+                    if _add_local_package_file(
+                        f"{prefix_with_slash}{import_name}.py", f"{import_name}.py"
+                    ) is not None:
+                        break
+                    raw_package_init = _add_local_package_file(
+                        f"{prefix_with_slash}{import_name}/__init__.py",
+                        f"{import_name}/__init__.py",
+                    )
+                    if raw_package_init is not None:
+                        # Package-local imports can themselves import more
+                        # package-local modules (``__init__ -> views -> tasks``).
+                        # Recursively materialize that finite, source-defined
+                        # dependency closure for the isolated runner.
+                        package_path = f"{prefix_with_slash}{import_name}"
+                        _add_relative_package_dependencies(
+                            package_path, import_name, raw_package_init, set()
+                        )
+                        break
+
+            # Importing ``package.module`` executes the package initializer first.
+            # Materialize the real initializer when available; using the selected
+            # target as ``__init__.py`` creates a false circular import and can
+            # mask the actual target under test.
+            if pkg_name and companion_files_map:
+                package_init_path = f"{parent_dir}/__init__.py"
+                try:
+                    init_fetched = self.fetch_file_content(owner, repo, commit_sha, package_init_path)
+                    companion_files_map[f"{pkg_name}/__init__.py"] = resolve_relative_package_imports(
+                        init_fetched.content, file_path=package_init_path, repo=repo
+                    )
+                except (FileNotFoundError, RuntimeError, ValueError):
+                    # Namespace-style packages need only the directory created by
+                    # the sandbox; do not substitute unrelated target code.
                     pass
         except Exception:
             pass
@@ -669,6 +834,7 @@ class GitHubRepoService:
         # Perform AST inspection using TargetManagerAgent
         supervisor = TargetManagerAgent()
         analysis = supervisor.ingest_file(str(dest_file))
+        analysis.companion_files = companion_files_map
 
         # Attach provenance metadata
         analysis.github_metadata = {

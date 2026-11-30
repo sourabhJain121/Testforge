@@ -198,6 +198,13 @@ def resolve_relative_package_imports(content: str, file_path: str, repo: str) ->
     parts = [p for p in file_path.replace("\\", "/").split("/") if p]
     if parts and parts[0] in ("src", "lib", "python"):
         parts = parts[1:]
+    elif parts and parts[0] in ("examples", "example", "samples", "sample"):
+        # For multi-directory example apps like examples/javascript/js_example/views.py
+        # or examples/tutorial/flaskr/auth.py, strip repository top-level grouping folders
+        if len(parts) >= 3:
+            parts = parts[2:]
+        else:
+            parts = parts[1:]
 
     # Exclude filename to determine package hierarchy
     pkg_parts = parts[:-1] if parts else []

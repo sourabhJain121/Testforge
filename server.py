@@ -1331,9 +1331,20 @@ def ingest_github(payload: GithubIngestPayload):
         meta = getattr(analysis, "github_metadata", {})
         try:
             dep_bundle = resolve_target_dependencies(str(saved_path), analysis.source_code)
+            if hasattr(analysis, "companion_files") and analysis.companion_files:
+                for k, v in analysis.companion_files.items():
+                    if k not in dep_bundle.companion_files:
+                        dep_bundle.companion_files[k] = v
             dep_dict = dep_bundle.to_dict()
+            dep_dict["companion_files_map"] = dep_bundle.companion_files
         except Exception:
-            dep_dict = {"companion_count": 0, "companion_files": [], "resolved_symbols": []}
+            c_map = getattr(analysis, "companion_files", {})
+            dep_dict = {
+                "companion_count": len(c_map),
+                "companion_files": list(c_map.keys()),
+                "companion_files_map": c_map,
+                "resolved_symbols": []
+            }
 
         return {
             "status": "success",
@@ -1349,6 +1360,7 @@ def ingest_github(payload: GithubIngestPayload):
             "line_count": analysis.line_count,
             "dependencies": getattr(analysis, "dependencies", []),
             "source_code": analysis.source_code,
+            "companion_files": dep_dict.get("companion_files_map", {}),
             "resolved_dependencies": dep_dict,
             "metadata": {
                 "source_github_url": meta.get("source_github_url", meta_url["normalized_url"]),
@@ -1384,6 +1396,12 @@ def discover_github_repo(payload: GithubRepoDiscoverPayload):
         raise HTTPException(status_code=422, detail=str(val_err))
 
     ref = payload.ref.strip() if payload.ref and payload.ref.strip() else url_info.get("ref")
+    if ref and ("http://" in ref or "https://" in ref or "github.com" in ref):
+        try:
+            ref_info = parse_github_repo_url(ref)
+            ref = ref_info.get("ref") or None
+        except Exception:
+            ref = None
     subpath = url_info.get("subpath")
 
     service = GitHubRepoService()
@@ -1443,9 +1461,20 @@ def ingest_github_repo_file(payload: GithubRepoIngestFilePayload):
         meta = getattr(analysis, "github_metadata", {})
         try:
             dep_bundle = resolve_target_dependencies(str(saved_path), analysis.source_code)
+            if hasattr(analysis, "companion_files") and analysis.companion_files:
+                for k, v in analysis.companion_files.items():
+                    if k not in dep_bundle.companion_files:
+                        dep_bundle.companion_files[k] = v
             dep_dict = dep_bundle.to_dict()
+            dep_dict["companion_files_map"] = dep_bundle.companion_files
         except Exception:
-            dep_dict = {"companion_count": 0, "companion_files": [], "resolved_symbols": []}
+            c_map = getattr(analysis, "companion_files", {})
+            dep_dict = {
+                "companion_count": len(c_map),
+                "companion_files": list(c_map.keys()),
+                "companion_files_map": c_map,
+                "resolved_symbols": []
+            }
 
         return {
             "status": "success",
@@ -1461,6 +1490,7 @@ def ingest_github_repo_file(payload: GithubRepoIngestFilePayload):
             "line_count": analysis.line_count,
             "dependencies": getattr(analysis, "dependencies", []),
             "source_code": analysis.source_code,
+            "companion_files": dep_dict.get("companion_files_map", {}),
             "resolved_dependencies": dep_dict,
             "metadata": {
                 "source_github_url": meta.get("source_github_url", ""),
@@ -1701,7 +1731,6 @@ def _run_orchestration_job(job_id: str, payload: HardeningRunPayload):
                         "MUTATION_EXECUTION_FAILED", "FAILED", "IMPORT_ERROR", "SYNTAX_ERROR",
                         "COLLECTION_ERROR", "INVALID_GENERATED_TEST"
                     )
-                    or getattr(final_state, "terminated", False)
                     or (getattr(final_state, "baseline_passed", True) is False)
                 )
 

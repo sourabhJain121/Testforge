@@ -277,8 +277,10 @@ class HybridLLMClient:
         if hasattr(self, "alert_callback") and callable(self.alert_callback):
             try:
                 self.alert_callback(alert_data)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[!] AST synthesis in _route_to_ast_synthesizer failed: {exc}")
+                import traceback
+                traceback.print_exc()
         try:
             from testforge.websocket_hub import global_websocket_hub
             global_websocket_hub.broadcast_event(alert_data)
@@ -287,8 +289,10 @@ class HybridLLMClient:
         if self.logger:
             try:
                 self.logger.log_event(alert_data.get("event_type", "API_ERROR_ALERT"), alert_data)
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[!] AST synthesis in _route_to_ast_synthesizer failed: {exc}")
+                import traceback
+                traceback.print_exc()
 
     def generate(
         self,
@@ -505,19 +509,53 @@ class HybridLLMClient:
 
         # Extract target Python source code from prompt
         source_code = ""
-        if "```python" in prompt:
-            parts = prompt.split("```python")
-            if len(parts) > 1:
-                source_code = parts[1].split("```")[0].strip()
-        elif "### Target Python Source Code:" in prompt:
-            source_code = prompt.split("### Target Python Source Code:")[1].split("###")[0].strip()
-        elif "TARGET SOURCE CODE:" in prompt:
-            source_code = prompt.split("TARGET SOURCE CODE:")[1].split("```")[0].strip()
-        elif "Target Code:" in prompt:
-            source_code = prompt.split("Target Code:")[1].split("\n\n")[0].strip()
+        import re
+        if "<untrusted_content" in prompt:
+            m = re.search(r"<untrusted_content[^>]*type=['\"]source_code['\"][^>]*>(.*?)</untrusted_content>", prompt, re.DOTALL)
+            if not m:
+                m = re.search(r"<untrusted_content[^>]*>(.*?)</untrusted_content>", prompt, re.DOTALL)
+            if m:
+                lines = [ln for ln in m.group(1).splitlines() if not re.match(r"^\s*#?\s*\[NOTICE:", ln)]
+                source_code = "\n".join(lines).strip()
+
+        if not source_code:
+            if "### Target Source Code to Test:" in prompt:
+                after_marker = prompt.split("### Target Source Code to Test:")[1]
+                if "```python" in after_marker:
+                    source_code = after_marker.split("```python")[1].split("```")[0].strip()
+                elif "```" in after_marker:
+                    source_code = after_marker.split("```")[1].split("```")[0].strip()
+                else:
+                    source_code = after_marker.split("###")[0].strip()
+            elif "### Target Python Source Code:" in prompt:
+                after_marker = prompt.split("### Target Python Source Code:")[1]
+                if "```python" in after_marker:
+                    source_code = after_marker.split("```python")[1].split("```")[0].strip()
+                elif "```" in after_marker:
+                    source_code = after_marker.split("```")[1].split("```")[0].strip()
+                else:
+                    source_code = after_marker.split("###")[0].strip()
+            elif "TARGET SOURCE CODE:" in prompt:
+                after_marker = prompt.split("TARGET SOURCE CODE:")[1]
+                if "```python" in after_marker:
+                    source_code = after_marker.split("```python")[1].split("```")[0].strip()
+                elif "```" in after_marker:
+                    source_code = after_marker.split("```")[1].split("```")[0].strip()
+                else:
+                    source_code = after_marker.split("###")[0].strip()
+            elif "Target Code:" in prompt:
+                source_code = prompt.split("Target Code:")[1].split("\n\n")[0].strip()
+            else:
+                blocks = re.findall(r"```python\s*(.+?)\s*```", prompt, flags=re.DOTALL)
+                for block in blocks:
+                    cleaned = block.strip()
+                    if cleaned and cleaned != "..." and len(cleaned.splitlines()) > 1:
+                        source_code = cleaned
+                        break
+                if not source_code and blocks:
+                    source_code = blocks[-1].strip()
 
         if "<untrusted_content" in source_code:
-            import re
             source_code = re.sub(r"</?untrusted_content[^>]*>", "", source_code).strip()
 
         expects_json = (
@@ -535,8 +573,10 @@ class HybridLLMClient:
                 res = synthesizer.synthesize_test_suite(source_code=source_code, iteration=iteration)
                 test_code = res.test_code
                 callables = res.covered_callables
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[!] AST synthesis in _route_to_ast_synthesizer failed: {exc}")
+                import traceback
+                traceback.print_exc()
 
         is_smoke_fallback = (not test_code or "def test_" not in test_code)
         if is_smoke_fallback:

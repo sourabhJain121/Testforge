@@ -299,6 +299,23 @@ class MutationTransformer(ast.NodeTransformer):
             return new_node
         return self.generic_visit(node)
 
+    def visit_Assign(self, node: ast.Assign) -> ast.AST:
+        if not self._line_allowed(node):
+            return self.generic_visit(node)
+        # Mutate non-dunder top-level/local variable assignments to None
+        is_dunder = any(
+            isinstance(t, ast.Name) and t.id.startswith("__") and t.id.endswith("__")
+            for t in node.targets
+        )
+        is_none_val = isinstance(node.value, ast.Constant) and node.value.value is None
+        if not is_dunder and not is_none_val:
+            if self._inc_id("CONST_VAL"):
+                new_node = ast.Assign(targets=node.targets, value=ast.Constant(value=None))
+                ast.copy_location(new_node, node)
+                self._mark_applied(node, "CONST_VAL", orig_node=node, mutated_node=new_node)
+                return new_node
+        return self.generic_visit(node)
+
     def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
         # 13. Statement Deletion Mutations (STATEMENT_DELETION - Extended operator)
         if self.include_held_out:

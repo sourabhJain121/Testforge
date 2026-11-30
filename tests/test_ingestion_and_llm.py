@@ -30,7 +30,7 @@ def test_openrouter_cascade_mode():
         engine_mode="openrouter",
         openrouter_api_key="mock_invalid_key_for_test"
     )
-    # Should attempt OpenRouter, fail on auth, and engage tier 4 fallback
-    with pytest.raises(RuntimeError) as exc_info:
-        client.generate("test prompt")
-    assert "Tier 4 Fallback Engaged" in str(exc_info.value)
+    # Should attempt OpenRouter, fail on auth, and engage AST deterministic fallback
+    res = client.generate("test prompt")
+    assert res is not None
+    assert client.active_provider == "AST Deterministic Synthesizer"

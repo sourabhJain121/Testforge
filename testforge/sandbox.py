@@ -320,12 +320,27 @@ def _populate_target_aliases(
     """Writes target code to target.py, module name aliases, and materializes companion dependencies."""
     with open(os.path.join(tmpdir, "target.py"), "w", encoding="utf-8") as f:
         f.write(code)
+
+    pkg_candidates: Set[str] = set()
+
     if target_file_path:
         base_name = os.path.basename(target_file_path)
         mod_name = os.path.splitext(base_name)[0]
         if mod_name != "target" and not mod_name.startswith("test_") and not mod_name.endswith("_test"):
             with open(os.path.join(tmpdir, f"{mod_name}.py"), "w", encoding="utf-8") as f:
                 f.write(code)
+
+        # Detect package directory when target is an __init__.py file
+        if "__init__" in mod_name:
+            m = re.search(r"([a-zA-Z0-9_]+?)_+init__$", mod_name)
+            if m:
+                raw_pkg = m.group(1).rstrip("_")
+                tokens = [t for t in raw_pkg.split("_") if t]
+                if tokens:
+                    pkg_candidates.add(tokens[-1])
+                if len(tokens) >= 2:
+                    pkg_candidates.add(f"{tokens[-2]}_{tokens[-1]}")
+
         parent_dir = os.path.dirname(target_file_path)
         if parent_dir and not os.path.isabs(parent_dir):
             clean_parent = os.path.normpath(parent_dir)
@@ -339,6 +354,44 @@ def _populate_target_aliases(
                         f.write(code)
                 except Exception:
                     pass
+
+    # Extract any local package references directly from AST imports
+    try:
+        t_ast = ast.parse(code)
+        for node in ast.walk(t_ast):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                first_tok = node.module.split(".")[0]
+                if target_file_path and first_tok in target_file_path:
+                    pkg_candidates.add(first_tok)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    first_tok = alias.name.split(".")[0]
+                    if target_file_path and first_tok in target_file_path:
+                        pkg_candidates.add(first_tok)
+    except Exception:
+        pass
+
+    # Filter disallowed third-party framework and stdlib module names
+    disallowed_pkg_names = {
+        "flask", "pytest", "requests", "werkzeug", "numpy", "pandas",
+        "scipy", "urllib", "os", "sys", "re", "json", "time", "math",
+        "typing", "datetime", "pathlib", "collections", "itertools",
+        "functools", "unittest", "click", "jinja2", "itsdangerous"
+    }
+    if hasattr(sys, "stdlib_module_names"):
+        disallowed_pkg_names.update(sys.stdlib_module_names)
+
+    pkg_candidates = {p for p in pkg_candidates if p.lower() not in disallowed_pkg_names}
+
+    # Write package directories and __init__.py for detected packages
+    for pkg in pkg_candidates:
+        pkg_dir = os.path.join(tmpdir, pkg)
+        try:
+            os.makedirs(pkg_dir, exist_ok=True)
+            with open(os.path.join(pkg_dir, "__init__.py"), "w", encoding="utf-8") as init_f:
+                init_f.write(code)
+        except Exception:
+            pass
 
     # Materialize companion modules for multi-file dependency resolution in isolated sandbox
     if companion_files:
@@ -360,6 +413,13 @@ def _populate_target_aliases(
             try:
                 with open(dest_file, "w", encoding="utf-8") as f:
                     f.write(comp_code)
+                # Also replicate companion into package directories if relevant
+                base_c = os.path.basename(rel_path)
+                for pkg in pkg_candidates:
+                    pkg_c_path = os.path.join(tmpdir, pkg, base_c)
+                    if not os.path.exists(pkg_c_path):
+                        with open(pkg_c_path, "w", encoding="utf-8") as p_f:
+                            p_f.write(comp_code)
             except Exception:
                 pass
 
@@ -549,6 +609,14 @@ def _evaluate_single_mutant_in_memory(
     if not test_code or not test_code.strip() or not mutated_code:
         return None
 
+    # Multi-file/package imports require Python's normal import ordering and
+    # package initialization.  The in-memory fast path pre-registers modules
+    # before their bodies execute, which makes a clean dependency look empty
+    # during target import (for example ``from flaskr.auth import
+    # login_required``).  Use the isolated filesystem runner for this case.
+    if companion_files:
+        return None
+
     # AST Syntax validation for mutated code: SyntaxError in mutant is an automatic kill
     try:
         mutant_ast = ast.parse(mutated_code)
@@ -576,32 +644,78 @@ def _evaluate_single_mutant_in_memory(
 
     # Determine module alias names
     mod_aliases = ["target"]
+    pkg_aliases: Set[str] = set()
     if target_file_path:
         base_name = os.path.basename(target_file_path)
         stem = os.path.splitext(base_name)[0]
         if stem and stem != "target":
             mod_aliases.append(stem)
+        if "__init__" in stem:
+            m = re.search(r"([a-zA-Z0-9_]+?)_+init__$", stem)
+            if m:
+                raw_pkg = m.group(1).rstrip("_")
+                tokens = [t for t in raw_pkg.split("_") if t]
+                if tokens:
+                    pkg_aliases.add(tokens[-1])
+                if len(tokens) >= 2:
+                    pkg_aliases.add(f"{tokens[-2]}_{tokens[-1]}")
         norm_p = os.path.normpath(target_file_path)
         if not os.path.isabs(norm_p):
             dot_p = os.path.splitext(norm_p)[0].replace(os.sep, ".")
             if dot_p and dot_p not in mod_aliases:
                 mod_aliases.append(dot_p)
 
+    # Check for direct local package imports in mutant_ast
+    for node in ast.walk(mutant_ast):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            first_tok = node.module.split(".")[0]
+            if target_file_path and first_tok in target_file_path:
+                pkg_aliases.add(first_tok)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                first_tok = alias.name.split(".")[0]
+                if target_file_path and first_tok in target_file_path:
+                    pkg_aliases.add(first_tok)
+
+    # Filter out stdlib and installed site-packages from package aliases
+    disallowed_pkg_names = {
+        "flask", "django", "requests", "pytest", "numpy", "pandas", "scipy",
+        "werkzeug", "jinja2", "click", "blinker", "urllib", "os", "sys",
+        "json", "math", "re", "time", "types", "typing", "collections",
+        "io", "copy", "uuid", "abc", "functools", "itertools", "pathlib",
+        "datetime", "logging", "unittest", "tempfile", "subprocess", "shutil"
+    }
+    if hasattr(sys, "stdlib_module_names"):
+        disallowed_pkg_names.update(sys.stdlib_module_names)
+    pkg_aliases = {p for p in pkg_aliases if p.lower() not in disallowed_pkg_names}
+
+    for p_alias in pkg_aliases:
+        if p_alias not in mod_aliases:
+            mod_aliases.append(p_alias)
+
     all_keys = list(mod_aliases)
     if companion_files:
         for rel_p in companion_files:
             c_stem = os.path.splitext(os.path.basename(rel_p))[0]
-            if c_stem:
+            if c_stem and c_stem not in all_keys:
                 all_keys.append(c_stem)
+            for p_alias in pkg_aliases:
+                sub_k = f"{p_alias}.{c_stem}"
+                if sub_k not in all_keys:
+                    all_keys.append(sub_k)
 
     saved_modules = {k: sys.modules.get(k) for k in all_keys}
     saved_attrs = {}
     start_time = time.perf_counter()
 
     try:
-        # 1. Mount and compile mutated target module
+        # 1. Mount target module
         target_mod = types.ModuleType("target")
         target_mod.__file__ = target_file_path or "target.py"
+        if pkg_aliases:
+            target_mod.__package__ = sorted(list(pkg_aliases))[0]
+            target_mod.__path__ = ["."]
+
         for alias in mod_aliases:
             sys.modules[alias] = target_mod
             if "." in alias:
@@ -615,19 +729,21 @@ def _evaluate_single_mutant_in_memory(
                 saved_attrs[(pkg, mod_name)] = getattr(pkg, mod_name, None)
                 setattr(pkg, mod_name, target_mod)
 
-        # Mount companion modules if provided
+        # 2. Pre-register companion modules to allow circular/package imports
+        c_mods_to_compile = []
         if companion_files:
             for rel_p, comp_code in companion_files.items():
                 c_stem = os.path.splitext(os.path.basename(rel_p))[0]
-                if c_stem:
+                if c_stem and c_stem != "__init__":
                     c_mod = types.ModuleType(c_stem)
                     c_mod.__file__ = rel_p
                     sys.modules[c_stem] = c_mod
-                    try:
-                        exec(compile(comp_code, rel_p, "exec"), c_mod.__dict__)
-                    except Exception:
-                        pass
+                    for p_alias in pkg_aliases:
+                        sys.modules[f"{p_alias}.{c_stem}"] = c_mod
+                        setattr(target_mod, c_stem, c_mod)
+                    c_mods_to_compile.append((comp_code, rel_p, c_mod))
 
+        # 3. Compile and execute target module
         try:
             exec(compile(mutant_ast, target_mod.__file__, "exec"), target_mod.__dict__)
         except Exception as exc:
@@ -646,6 +762,13 @@ def _evaluate_single_mutant_in_memory(
                 "tests_errors": 0,
                 "has_exec_error": False,
             }
+
+        # 4. Compile companion modules once target definitions are in place
+        for comp_code, rel_p, c_mod in c_mods_to_compile:
+            try:
+                exec(compile(comp_code, rel_p, "exec"), c_mod.__dict__)
+            except Exception:
+                pass
 
         # 2. Compile and execute test suite module
         test_mod = types.ModuleType("test_target")

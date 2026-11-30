@@ -603,12 +603,39 @@ class IntelligentASTSynthesizer:
 
         # If no callable or data tests were synthesized, synthesize general module export assertions
         if not test_functions:
-            test_functions.append("""def test_module_import_and_exports():
+            expected_symbols = [c.name for c in discovery.module_functions] + [c.name for c in discovery.classes]
+            non_none_symbols = []
+            # Safely discover top-level public assignments / constants
+            try:
+                tree = ast.parse(source_code)
+                for node in tree.body:
+                    if isinstance(node, ast.Assign):
+                        is_none = (isinstance(node.value, ast.Constant) and node.value.value is None)
+                        for tgt in node.targets:
+                            if isinstance(tgt, ast.Name) and not tgt.id.startswith("_"):
+                                expected_symbols.append(tgt.id)
+                                if not is_none:
+                                    non_none_symbols.append(tgt.id)
+            except Exception:
+                pass
+            exp_syms_repr = repr(sorted(list(set(expected_symbols))))
+            non_none_syms_repr = repr(sorted(list(set(non_none_symbols))))
+            test_functions.append(f"""def test_module_import_and_exports():
     import target
     assert target is not None
     exported = [attr for attr in dir(target) if not attr.startswith('__')]
     assert isinstance(exported, list)
-    assert len(exported) >= 0
+    expected_symbols = {exp_syms_repr}
+    if expected_symbols:
+        assert len(exported) > 0
+        for sym in expected_symbols:
+            assert hasattr(target, sym), f"Expected symbol '{{sym}}' not exported by target"
+    else:
+        assert hasattr(target, '__name__')
+    non_none_symbols = {non_none_syms_repr}
+    for sym in non_none_symbols:
+        if hasattr(target, sym):
+            assert getattr(target, sym) is not None, f"Exported symbol '{{sym}}' should not be None"
 """)
 
         # Merge imports and test functions
@@ -1170,11 +1197,35 @@ class IntelligentASTSynthesizer:
                         f"def test_{c_name.lower()}_initialization():",
                         f"    obj = {c_name}({init_args_str})",
                     ]
-                    for attr_name in ("key", "value", "prev", "next", "data", "val"):
+                    probe_attrs = []
+                    if hasattr(init_probe, "__dict__"):
+                        probe_attrs.extend([k for k in init_probe.__dict__.keys() if not k.startswith("__") or k.startswith("__name__")])
+                    if cls_info.init_method:
+                        for arg_name in cls_info.init_method.pos_args:
+                            if hasattr(init_probe, arg_name):
+                                probe_attrs.append(arg_name)
+                    for attr_name in ("key", "value", "prev", "next", "data", "val", "name", "converter", "get_converter"):
                         if hasattr(init_probe, attr_name):
-                            exp_a = getattr(init_probe, attr_name)
-                            a_code, _ = self._build_value_assertion(f"obj.{attr_name}", exp_a)
+                            probe_attrs.append(attr_name)
+
+                    seen_attrs = set()
+                    for attr in probe_attrs:
+                        if attr in seen_attrs:
+                            continue
+                        seen_attrs.add(attr)
+                        val = getattr(init_probe, attr, None)
+                        if not callable(val):
+                            a_code, is_m = self._build_value_assertion(f"obj.{attr}", val)
                             n_lines.append(f"    {a_code}")
+                            if is_m:
+                                result.meaningful_assertions_count += 1
+                            else:
+                                result.invariant_assertions_count += 1
+
+                    if len(n_lines) == 2:
+                        n_lines.append(f"    assert isinstance(obj, {c_name})")
+                        result.invariant_assertions_count += 1
+
                     tests.append("\n".join(n_lines))
                     result.total_test_count += 1
                 except Exception:
@@ -2153,6 +2204,11 @@ class IntelligentASTSynthesizer:
             p_low = p.lower()
             inferred_t = inferred_types.get(p, "")
 
+            # Normalize type annotation (strip t./typing. prefixes and Optional/Union None)
+            clean_t = re.sub(r"\b(t|typing)\.", "", t)
+            clean_t = re.sub(r"\s*\|\s*none\b", "", clean_t, flags=re.IGNORECASE)
+            clean_t = re.sub(r"^optional\[(.*)\]$", r"\1", clean_t, flags=re.IGNORECASE).strip()
+
             # Bisect / insort algorithm parameter targeting
             if is_bisect:
                 if p_idx == 0 or p == "a":
@@ -2171,20 +2227,15 @@ class IntelligentASTSynthesizer:
                     pos_vals.append(None)
                     continue
 
-            # Inferred sequence and mutable list types from AST usage
-            if inferred_t == "MUTABLE_LIST":
-                pos_vals.append([5, 2, 8, 1, 9])
-                continue
-            elif inferred_t == "SEQUENCE_LIST":
-                pos_vals.append([1, 2, 4, 8, 16])
-                continue
-            if t == "float":
-                pos_vals.append(100.0 if "price" in p_low or "amount" in p_low else 10.0)
-            elif t == "int":
-                pos_vals.append(2)
-            elif t == "bool":
-                pos_vals.append(False)
-            elif t == "str" or t.startswith("str"):
+            # Explicit type annotations take precedence over AST usage heuristics
+            if any(m in clean_t for m in ("dict", "mapping")):
+                if "stock" in p_low:
+                    pos_vals.append({"SKU-001": 20})
+                elif "files" in p_low:
+                    pos_vals.append({"file": ("test.txt", b"data")})
+                else:
+                    pos_vals.append({"KEY_1": "val_1"})
+            elif clean_t in ("str", "text", "string") or clean_t.startswith("str") or clean_t.startswith("string") or (("str" in clean_t) and "list" not in clean_t and "dict" not in clean_t):
                 if p in str_sets and str_sets[p]:
                     pos_vals.append(sorted(list(str_sets[p]))[0])
                 elif "country" in p_low:
@@ -2211,26 +2262,30 @@ class IntelligentASTSynthesizer:
                     pos_vals.append("X")
                 else:
                     pos_vals.append("test")
-            elif t in ("list", "sequence") or t.startswith("list") or "list[" in t or t.startswith("sequence") or "sequence[" in t or p_low in ("values", "items", "numbers", "leaves", "board"):
-                if "list[list" in t or any(x in p_low for x in ("board", "grid", "matrix")):
+            elif clean_t == "int":
+                pos_vals.append(2)
+            elif clean_t == "float":
+                pos_vals.append(100.0 if "price" in p_low or "amount" in p_low else 10.0)
+            elif clean_t == "bool":
+                pos_vals.append(False)
+            elif any(m in clean_t for m in ("list", "sequence", "iterable")) or "list[" in clean_t or "sequence[" in clean_t:
+                if "list[list" in clean_t or any(x in p_low for x in ("board", "grid", "matrix")):
                     pos_vals.append([[" " for _ in range(3)] for _ in range(3)])
-                elif any(x in t for x in ("float", "int", "number")) or any(x in p_low for x in ("val", "num", "point", "score")):
+                elif any(x in clean_t for x in ("float", "int", "number")) or any(x in p_low for x in ("val", "num", "point", "score")):
                     pos_vals.append([10.0, 20.0, 30.0, 40.0, 50.0])
-                elif any(x in t for x in ("str", "text", "string")) or any(x in p_low for x in ("leaves", "tokens", "lines", "words", "tags")):
+                elif any(x in clean_t for x in ("str", "text", "string")) or any(x in p_low for x in ("leaves", "tokens", "lines", "words", "tags")):
                     pos_vals.append(["leaf_1", "leaf_2", "leaf_3", "leaf_4"])
                 elif "order" in p_low:
                     pos_vals.append([{"unit_price": 50.0, "quantity": 2, "weight_kg": 1.0}])
                 else:
                     pos_vals.append(["item_1", "item_2"])
-            elif t in ("dict", "mapping") or t.startswith("dict") or "dict[" in t or t.startswith("mapping"):
-                if "stock" in p_low:
-                    pos_vals.append({"SKU-001": 20})
-                elif "files" in p_low:
-                    pos_vals.append({"file": ("test.txt", b"data")})
-                else:
-                    pos_vals.append({"key_1": "val_1"})
-            elif t.startswith("set") or "set[" in t:
+            elif clean_t.startswith("set") or "set[" in clean_t:
                 pos_vals.append({"item1", "item2"})
+            # Fallback to AST-inferred usage when explicit type annotation is not available
+            elif inferred_t == "MUTABLE_LIST":
+                pos_vals.append([5, 2, 8, 1, 9])
+            elif inferred_t == "SEQUENCE_LIST":
+                pos_vals.append([1, 2, 4, 8, 16])
             # Heuristic fallbacks when t is not explicitly typed
             elif any(x in p_low for x in ("price", "amount", "cost", "weight", "distance", "fee", "rate")):
                 pos_vals.append(100.0 if "price" in p_low or "amount" in p_low else 10.0)
@@ -2270,18 +2325,26 @@ class IntelligentASTSynthesizer:
             t = sig.arg_types.get(p, "").lower()
             p_low = p.lower()
             inferred_t = inferred_types.get(p, "")
+            clean_t = re.sub(r"\b(t|typing)\.", "", t)
+            clean_t = re.sub(r"\s*\|\s*none\b", "", clean_t, flags=re.IGNORECASE)
+            clean_t = re.sub(r"^optional\[(.*)\]$", r"\1", clean_t, flags=re.IGNORECASE).strip()
+
             if is_bisect and p == "key":
                 kw_vals[p] = None
+            elif any(m in clean_t for m in ("dict", "mapping")):
+                kw_vals[p] = {}
+            elif clean_t in ("str", "text", "string") or clean_t.startswith("str") or (("str" in clean_t) and "list" not in clean_t and "dict" not in clean_t):
+                kw_vals[p] = "test"
+            elif clean_t == "int":
+                kw_vals[p] = 10
+            elif clean_t == "float":
+                kw_vals[p] = 10.0
+            elif clean_t == "bool" or p_low.startswith("is_"):
+                kw_vals[p] = False
+            elif any(m in clean_t for m in ("list", "sequence", "iterable")):
+                kw_vals[p] = ["item_1"]
             elif inferred_t in ("SEQUENCE_LIST", "MUTABLE_LIST"):
                 kw_vals[p] = [1, 2, 4, 8, 16]
-            elif t == "bool" or p_low.startswith("is_"):
-                kw_vals[p] = False
-            elif t == "str":
-                kw_vals[p] = "test"
-            elif t == "int":
-                kw_vals[p] = 10
-            elif t == "float":
-                kw_vals[p] = 10.0
             else:
                 kw_vals[p] = None
 

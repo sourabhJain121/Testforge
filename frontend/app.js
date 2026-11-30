@@ -1930,8 +1930,10 @@ document.addEventListener('DOMContentLoaded', () => {
     state.activeTarget.lineCount = analysisData.line_count || 0;
     state.activeTarget.dependencies = analysisData.dependencies || [];
     state.activeTarget.metadata = analysisData.metadata || null;
-    if (analysisData.resolved_dependencies && analysisData.resolved_dependencies.companion_files) {
-      state.activeTarget.companionFiles = Object.assign({}, analysisData.resolved_dependencies.companion_files);
+    if (analysisData.companion_files && typeof analysisData.companion_files === 'object' && !Array.isArray(analysisData.companion_files)) {
+      state.activeTarget.companionFiles = Object.assign({}, analysisData.companion_files);
+    } else if (analysisData.resolved_dependencies?.companion_files_map && typeof analysisData.resolved_dependencies.companion_files_map === 'object') {
+      state.activeTarget.companionFiles = Object.assign({}, analysisData.resolved_dependencies.companion_files_map);
     } else if (!state.activeTarget.companionFiles) {
       state.activeTarget.companionFiles = {};
     }
@@ -2489,9 +2491,16 @@ document.addEventListener('DOMContentLoaded', () => {
             const proceed = confirm(`⚠️ "${fileName}" is classified as an automated test file, not an application target module.\n\nIngesting a test suite as target code often fails baseline validation due to missing external pytest fixtures and runners.\n\nAre you sure you want to ingest this test file as target code?`);
             if (!proceed) return;
           }
+          let ingestTimeoutId = null;
           try {
             ingestBtn.disabled = true;
             ingestBtn.textContent = '⏳ Ingesting...';
+
+            // Repository content retrieval is remote I/O.  Without a client
+            // deadline a stalled upstream request leaves this row permanently
+            // disabled and provides no user-visible failure state.
+            const controller = new AbortController();
+            ingestTimeoutId = window.setTimeout(() => controller.abort(), 45000);
 
             const res = await fetch('/api/github/repo/ingest-file', {
               method: 'POST',
@@ -2501,6 +2510,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 commit_sha: currentRepoDiscovery.commit_sha,
                 path: file.path,
               }),
+              signal: controller.signal,
             });
 
             if (!res.ok) {
@@ -2512,8 +2522,12 @@ document.addEventListener('DOMContentLoaded', () => {
             populateModeCResults(data);
             showToast(`Ingested ${data.filename} from repository!`, 'success');
           } catch (err) {
-            showToast(`File Ingestion Error: ${err.message}`, 'error');
+            const message = err && err.name === 'AbortError'
+              ? 'Repository import timed out after 45 seconds. Please retry; the server did not return a result.'
+              : (err && err.message ? err.message : 'Unexpected repository import failure');
+            showToast(`File Ingestion Error: ${message}`, 'error');
           } finally {
+            if (ingestTimeoutId !== null) window.clearTimeout(ingestTimeoutId);
             ingestBtn.disabled = false;
             ingestBtn.textContent = 'Ingest 🎯';
           }
@@ -3041,7 +3055,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const reportedHardeningStatus = fs.final_hardening_status || (jobData && jobData.final_hardening_status);
     const isFailureStatus = ['FAILED_BASELINE', 'EXECUTION_ERROR', 'IMPORT_ERROR', 'SYNTAX_ERROR', 'COLLECTION_ERROR', 'INVALID_GENERATED_TEST', 'FAILED'].includes(reportedHardeningStatus);
     const baselineRun = fs.baseline_run || {};
-    const basePassed = fs.baseline_passed === true || (baselineRun.passed === true) || (fs.baseline_tests_passed > 0 && (fs.baseline_tests_failed || 0) === 0);
+    const basePassed = (fs.baseline_tests_passed > 0 && (fs.baseline_tests_failed || 0) === 0) && (fs.baseline_passed !== false) && (baselineRun.passed !== false);
     const hasZeroBaseline = (fs.baseline_tests_passed === 0 && (fs.baseline_tests_executed > 0 || fs.baseline_tests_generated > 0)) || fs.baseline_passed === false;
     const isFailed = data.status === 'FAILED' ||
       (jobData && jobData.status === 'FAILED') ||
@@ -4208,7 +4222,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (dom.kpiBaseExec) dom.kpiBaseExec.innerHTML = `<span id="baseline-executed">${baseExec}</span>`;
     if (dom.kpiBasePass) dom.kpiBasePass.innerHTML = `<span id="baseline-passed">${basePass}</span>`;
     if (dom.kpiBaseFail) dom.kpiBaseFail.innerHTML = `<span id="baseline-failed">${baseFail}</span>`;
-    const basePassed = finalState.baseline_passed === true || (baseline.passed === true) || (baseFail === 0 && basePass > 0);
+    const basePassed = (basePass > 0 && baseFail === 0) && (finalState.baseline_passed !== false) && (baseline.passed !== false);
     if (dom.kpiBaseVerdict) dom.kpiBaseVerdict.innerHTML = `<span id="baseline-verdict">${basePassed ? '🟢 ALL PASSED' : (baseFail > 0 ? '🔴 HAS FAILURES' : '⚪ NONE')}</span>`;
 
     // ROW 2: Mutation & Coverage
@@ -4467,7 +4481,10 @@ document.addEventListener('DOMContentLoaded', () => {
           <p style="font-size: 0.82rem; color: #94a3b8; margin: 0;">
             ${isTargetAchieved
               ? 'TestForge autonomously synthesized and hardened tests that kill all targeted mutant faults while preserving 100% clean-code test integrity.'
-              : `Pipeline executed to completion with full clean-code integrity. The mutation score (${finalScore.toFixed(1)}%) remained below the target (${targetScore}%) because the ${mutSurv} surviving mutant(s) represent boundary-condition invariants, potential equivalent mutations, or required additional reflection cycles beyond the current budget.`}
+              : (mutSurv > 0
+                  ? `Pipeline executed to completion with full clean-code integrity. The mutation score (${finalScore.toFixed(1)}%) remained below the target (${targetScore}%) because the ${mutSurv} surviving mutant(s) represent boundary-condition invariants, potential equivalent mutations, or required additional reflection cycles beyond the current budget.`
+                  : `Pipeline executed to completion. The mutation score (${finalScore.toFixed(1)}%) remained below the target (${targetScore}%). No eligible mutants survived or mutation testing completed without additional mutations.`
+                )}
           </p>
         </div>
       `;

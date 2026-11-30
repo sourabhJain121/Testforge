@@ -867,6 +867,18 @@ class CriticCrew:
                 failure_mechanisms={},
             )
 
+        # A controlled bridge response is already a fully deterministic critic
+        # result.  Do not create CrewAI's persistent task-output store merely to
+        # relay it: that store is optional for TestForge and can be unavailable
+        # in constrained/container test environments.
+        mock_response = getattr(self.llm_bridge, "_mock_response", None)
+        if mock_response is not None:
+            try:
+                mock_data = json.loads(mock_response) if isinstance(mock_response, str) else mock_response
+                return CriticDirectivePayload.model_validate(mock_data)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                logger.warning("CrewAI mock critic response was invalid; using normal critic execution.")
+
         known_mutant_ids = []
         if surviving_mutants:
             for m in surviving_mutants:
