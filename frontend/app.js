@@ -3040,10 +3040,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const fs = (jobData && jobData.final_state) || (data.metrics) || {};
     const reportedHardeningStatus = fs.final_hardening_status || (jobData && jobData.final_hardening_status);
     const isFailureStatus = ['FAILED_BASELINE', 'EXECUTION_ERROR', 'IMPORT_ERROR', 'SYNTAX_ERROR', 'COLLECTION_ERROR', 'INVALID_GENERATED_TEST', 'FAILED'].includes(reportedHardeningStatus);
+    const baselineRun = fs.baseline_run || {};
+    const basePassed = fs.baseline_passed === true || (baselineRun.passed === true) || (fs.baseline_tests_passed > 0 && (fs.baseline_tests_failed || 0) === 0);
+    const hasZeroBaseline = (fs.baseline_tests_passed === 0 && (fs.baseline_tests_executed > 0 || fs.baseline_tests_generated > 0)) || fs.baseline_passed === false;
     const isFailed = data.status === 'FAILED' ||
       (jobData && jobData.status === 'FAILED') ||
-      fs.terminated === true ||
       fs.baseline_passed === false ||
+      basePassed === false ||
+      hasZeroBaseline ||
       isFailureStatus;
 
     if (isFailed) {
@@ -3348,7 +3352,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
               <h3 style="margin: 0;">✔ SUCCESS: Target mutation score achieved (Adjusted: ${finalScore}% >= ${targetScore}% with ${lineCovPct}% line coverage)</h3>
               <div style="display: flex; gap: 0.4rem; font-size: 0.78rem;">
-                <span class="badge badge-success badge-green">Baseline: 100% Passed</span>
+                ${basePassed ? '<span class="badge badge-success badge-green">Baseline: 100% Passed</span>' : '<span class="badge badge-danger badge-red">Baseline: Failed</span>'}
                 <span class="badge badge-success badge-green">Target: Achieved</span>
               </div>
             </div>
@@ -3364,7 +3368,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
               <h3 style="margin: 0; color: #f59e0b;">⚠ FINALIZED: Below target mutation score (${finalScore}% < ${targetScore}%)</h3>
               <div style="display: flex; gap: 0.4rem; font-size: 0.78rem;">
-                <span class="badge badge-success badge-green">Baseline: 100% Passed</span>
+                ${basePassed ? '<span class="badge badge-success badge-green">Baseline: 100% Passed</span>' : '<span class="badge badge-danger badge-red">Baseline: Failed</span>'}
                 <span class="badge badge-warning badge-amber">Target: Below Threshold</span>
               </div>
             </div>
@@ -3839,12 +3843,13 @@ document.addEventListener('DOMContentLoaded', () => {
       const isFailureStatus = ['FAILED_BASELINE', 'EXECUTION_ERROR', 'IMPORT_ERROR', 'SYNTAX_ERROR', 'COLLECTION_ERROR', 'INVALID_GENERATED_TEST', 'FAILED'].includes(reportedHardeningStatus);
       const isJobFailed = activeStage === 'FAILED' ||
         (job && job.status === 'FAILED') ||
-        fs.terminated === true ||
         fs.baseline_passed === false ||
+        (fs.baseline_tests_passed === 0 && (fs.baseline_tests_executed > 0 || fs.baseline_tests_generated > 0)) ||
         isFailureStatus;
 
+      const isFinal = !isJobFailed && (activeStage === 'FINALIZED' || activeStage === 'FINISHED' || activeStage === 'TIMED_OUT' || (job && (job.status === 'COMPLETED' || job.status === 'TIMED_OUT')));
+
       if (suiteEl) {
-        const isFinal = !isJobFailed && (activeStage === 'FINALIZED' || activeStage === 'FINISHED' || activeStage === 'TIMED_OUT' || (job && (job.status === 'COMPLETED' || job.status === 'TIMED_OUT')));
         if (isJobFailed) {
           const failReason = reportedHardeningStatus ? ` (${reportedHardeningStatus.replace(/_/g, ' ')})` : '';
           suiteEl.textContent = `Baseline Failed${failReason}`;
@@ -3867,6 +3872,8 @@ document.addEventListener('DOMContentLoaded', () => {
           dom.bbMutantSummary.textContent = 'Not Executed (Baseline Failed)';
         } else if (ms.generated > 0) {
           dom.bbMutantSummary.textContent = `${ms.killed} Killed / ${ms.generated} Gen (${ms.score}%)`;
+        } else if (isFinal) {
+          dom.bbMutantSummary.textContent = '0 Mutants Generated';
         } else {
           dom.bbMutantSummary.textContent = 'Generating AST mutants...';
         }
@@ -3877,8 +3884,12 @@ document.addEventListener('DOMContentLoaded', () => {
         const cs = spaces.CriticSpace;
         if (isJobFailed) {
           dom.bbCriticSummary.textContent = 'Skipped (Baseline Failed)';
+        } else if (cs.directives_count > 0) {
+          dom.bbCriticSummary.textContent = `${cs.directives_count} Directives active`;
+        } else if (isFinal) {
+          dom.bbCriticSummary.textContent = 'Finalized (No remaining diffs)';
         } else {
-          dom.bbCriticSummary.textContent = cs.directives_count > 0 ? `${cs.directives_count} Directives active` : 'Analyzing diffs...';
+          dom.bbCriticSummary.textContent = 'Analyzing diffs...';
         }
       }
 
@@ -4206,8 +4217,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const isFailedRun = statusOverride === 'FAILED'
       || job.status === 'FAILED'
-      || finalState.terminated === true
       || finalState.baseline_passed === false
+      || basePassed === false
+      || (basePass === 0 && (baseGen > 0 || baseExec > 0))
       || finalState.final_hardening_status === 'FAILED_BASELINE'
       || finalState.final_hardening_status === 'EXECUTION_ERROR'
       || finalState.final_hardening_status === 'IMPORT_ERROR'
@@ -4443,7 +4455,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; margin-bottom: 0.5rem;">
             <h3 style="margin: 0;">${isTargetAchieved ? '🏆 Autonomous Hardening Verified (Target Achieved)' : '⚠️ Pipeline Completed — Mutation Target Unreached'}</h3>
             <div style="display: flex; gap: 0.4rem; font-size: 0.78rem;">
-              <span class="badge badge-green">Baseline: 100% Passed</span>
+              ${basePassed ? '<span class="badge badge-green">Baseline: 100% Passed</span>' : '<span class="badge badge-red">Baseline: Failed</span>'}
               <span class="badge" style="background: rgba(14, 165, 233, 0.2); color: #7dd3fc; border: 1px solid #0ea5e9;">Pipeline: Finished</span>
               <span class="badge ${isTargetAchieved ? 'badge-green' : 'badge-amber'}">${isTargetAchieved ? 'Target: Achieved' : 'Target: Unreached'}</span>
             </div>

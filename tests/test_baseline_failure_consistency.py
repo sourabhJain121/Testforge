@@ -131,6 +131,41 @@ def test_server_status_fallback_on_failed_job():
         JOBS.pop(fake_job_id, None)
 
 
+def test_candidate_suite_validation_code_retention_consistency():
+    """
+    Verifies that GranularTestValidator guarantees consistency between retained_count
+    and retained_test_code (retained_count must be 0 if retained_test_code is empty)
+    and that imported target test functions are not collected as tests of the suite.
+    """
+    from testforge.sandbox import GranularTestValidator, ParallelSandboxRunner
+
+    val = GranularTestValidator()
+    runner = ParallelSandboxRunner(timeout_seconds=5)
+
+    target_code = """
+def test_dummy_fixture_fn(some_missing_fixture):
+    pass
+
+def calculate_tax(amount):
+    return amount * 0.1
+"""
+    candidate_test = """
+import pytest
+from target import *
+
+def test_tax_calc():
+    assert calculate_tax(100) == 10.0
+"""
+    res = val.validate_candidate_suite(
+        candidate_test_code=candidate_test,
+        target_code=target_code,
+        sandbox_runner=runner,
+    )
+    assert res.retained_count >= 1
+    assert res.retained_test_code != ""
+    assert "def test_tax_calc" in res.retained_test_code
+
+
 def test_sandbox_error_classification_distinguishes_assertion_from_invalid_test():
     """
     Verifies that parse_pytest_output and sandbox error parsing accurately classifies

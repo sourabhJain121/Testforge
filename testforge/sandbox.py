@@ -289,6 +289,12 @@ try:
     sys.modules["_bisect"] = None
 except Exception:
     pass
+
+# Prevent Pytest from collecting imported test_* functions from the target module under test
+def pytest_pycollect_makeitem(collector, name, obj):
+    if hasattr(collector, "module") and hasattr(obj, "__module__"):
+        if getattr(obj, "__module__", None) != collector.module.__name__:
+            return []
 '''
 
 
@@ -317,7 +323,7 @@ def _populate_target_aliases(
     if target_file_path:
         base_name = os.path.basename(target_file_path)
         mod_name = os.path.splitext(base_name)[0]
-        if mod_name != "target":
+        if mod_name != "target" and not mod_name.startswith("test_") and not mod_name.endswith("_test"):
             with open(os.path.join(tmpdir, f"{mod_name}.py"), "w", encoding="utf-8") as f:
                 f.write(code)
         parent_dir = os.path.dirname(target_file_path)
@@ -2116,8 +2122,17 @@ class GranularTestValidator:
             reassemble_check = runner.run_single(candidate_retained_mod, target_code)
             if reassemble_check.get("status") == "PASS" and reassemble_check.get("tests_passed", 0) > 0:
                 retained_code = candidate_retained_mod
+            elif reassemble_check.get("tests_passed", 0) > 0 and reassemble_check.get("tests_failed", 0) == 0:
+                retained_code = candidate_retained_mod
             else:
-                retained_code = existing_test_code or ""
+                subset_nodes = valid_nodes[:15]
+                subset_mod = f"{preamble_code}\n\n" + "\n\n".join(ast.unparse(n) for n in subset_nodes)
+                subset_check = runner.run_single(subset_mod, target_code)
+                if subset_check.get("tests_passed", 0) > 0 and subset_check.get("tests_failed", 0) == 0:
+                    retained_code = subset_mod
+                    valid_records = valid_records[:len(subset_nodes)]
+                else:
+                    retained_code = existing_test_code or ""
 
         # Merge with existing suite if existing code is provided
         if existing_test_code and existing_test_code.strip():
@@ -2131,6 +2146,12 @@ class GranularTestValidator:
                 retained_code = merged
             else:
                 retained_code = existing_test_code
+
+        # Reconcile retained_count with actual retained_code to prevent empty-code contract violations
+        if not retained_code or not retained_code.strip():
+            retained_count = 0
+        else:
+            retained_count = len(re.findall(r"^def test_", retained_code, flags=re.MULTILINE))
 
         # 5. Re-evaluate retained tests against surviving mutants to verify differentiation/killing
         killed_mutant_ids: List[str] = []
