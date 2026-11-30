@@ -416,6 +416,8 @@ class ReflectionRepairAgent:
             name="reflection_repair_agent",
             model=self.model_bridge,
             output_schema=RepairDirectivePayload,
+            disallow_transfer_to_parent=True,
+            disallow_transfer_to_peers=True,
         )
         self.session_service = InMemorySessionService()
         self.runner = Runner(

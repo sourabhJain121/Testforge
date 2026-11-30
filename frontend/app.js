@@ -2442,7 +2442,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const fileName = parts.pop();
       const dirPath = parts.length > 0 ? parts.join('/') + '/' : '';
       const sizeKb = file.size_bytes ? (file.size_bytes / 1024).toFixed(1) + ' KB' : '—';
-      const isTest = file.is_test_file ? '<span class="badge badge-amber" style="font-size: 0.65rem; margin-left: 0.4rem;">test</span>' : '';
+      const isTest = file.is_test_file ? '<span class="badge badge-amber" style="font-size: 0.65rem; margin-left: 0.4rem;" title="Automated Test Suite (Not Target Application Code)">⚠️ test suite</span>' : '';
 
       row.innerHTML = `
         <td style="word-break: break-all;">
@@ -2460,6 +2460,10 @@ document.addEventListener('DOMContentLoaded', () => {
       if (ingestBtn) {
         ingestBtn.addEventListener('click', async () => {
           if (!currentRepoDiscovery) return;
+          if (file.is_test_file) {
+            const proceed = confirm(`⚠️ "${fileName}" is classified as an automated test file, not an application target module.\n\nIngesting a test suite as target code often fails baseline validation due to missing external pytest fixtures and runners.\n\nAre you sure you want to ingest this test file as target code?`);
+            if (!proceed) return;
+          }
           try {
             ingestBtn.disabled = true;
             ingestBtn.textContent = '⏳ Ingesting...';
@@ -3183,7 +3187,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // Update SuiteSpace in Blackboard Strip
     const suiteStatusEl = document.getElementById('bb-suite-status') || dom.bbSuiteSummary || document.getElementById('bb-suite-summary');
     if (suiteStatusEl) {
-      suiteStatusEl.textContent = `Finalized (${basePass} clean tests)`;
+      const isFailedRunCheck = state.hardening.status === 'FAILED' || (jobData && jobData.status === 'FAILED');
+      suiteStatusEl.textContent = isFailedRunCheck ? `Halted (${basePass} clean tests)` : `Finalized (${basePass} clean tests)`;
     }
 
     // Update Dual-Framework Agent Latencies
@@ -4165,12 +4170,16 @@ document.addEventListener('DOMContentLoaded', () => {
     const lastIter = iterList.length > 0 ? iterList[iterList.length - 1] : null;
 
     const isFailedRun = statusOverride === 'FAILED'
+      || job.status === 'FAILED'
+      || finalState.terminated === true
+      || finalState.baseline_passed === false
       || finalState.final_hardening_status === 'FAILED_BASELINE'
       || finalState.final_hardening_status === 'EXECUTION_ERROR'
       || finalState.final_hardening_status === 'IMPORT_ERROR'
       || finalState.final_hardening_status === 'SYNTAX_ERROR'
       || finalState.final_hardening_status === 'COLLECTION_ERROR'
-      || finalState.final_hardening_status === 'INVALID_GENERATED_TEST';
+      || finalState.final_hardening_status === 'INVALID_GENERATED_TEST'
+      || finalState.final_hardening_status === 'FAILED';
     const totalLines = state.activeTarget.lineCount || finalState.num_statements || 0;
     const covPct = isFailedRun
       ? null
@@ -4363,13 +4372,9 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     dom.kpiFinalStatus.innerHTML = `<span class="${statusClass}">${statusDisplay}</span>`;
 
-    const isFailedRun = statusOverride === 'FAILED' ||
-      job.status === 'FAILED' ||
-      finalState.terminated === true ||
-      finalState.baseline_passed === false ||
-      isFailureStatus;
+    const runFailed = isFailedRun || isFailureStatus;
 
-    if (isFailedRun) {
+    if (runFailed) {
       dom.hardeningVerdictBanner.classList.remove('hidden');
       dom.hardeningVerdictBanner.className = 'verdict-banner failed';
       const failureReason = finalState.termination_reason || finalState.baseline_execution_error || job.error || 'Clean target validation failed or dependencies could not be imported.';
@@ -6022,6 +6027,19 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                   })
                   .catch(() => {});
+              }
+            } else if (ev.stage === 'FAILED' || ev.phase === 'FAILED') {
+              if (activeJobId && activeJobId !== 'current') {
+                fetch(`/api/harden/status/${activeJobId}`)
+                  .then(r => r.ok ? r.json() : null)
+                  .then(jData => {
+                    finalizeHardeningRun({ status: 'FAILED', job: jData, job_id: activeJobId, detail: ev.detail });
+                  })
+                  .catch(() => {
+                    finalizeHardeningRun({ status: 'FAILED', job_id: activeJobId, detail: ev.detail });
+                  });
+              } else {
+                finalizeHardeningRun({ status: 'FAILED', detail: ev.detail });
               }
             } else if (ev.stage === 'TIMED_OUT' || ev.phase === 'TIMED_OUT' || ev.status === 'TIMED_OUT') {
               if (activeJobId && activeJobId !== 'current') {

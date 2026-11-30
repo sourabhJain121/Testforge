@@ -35,7 +35,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, Field
 
-from testforge.ingestion import IngestionAnalysis, TargetManagerAgent
+from testforge.ingestion import IngestionAnalysis, TargetManagerAgent, resolve_relative_package_imports
 from testforge.network_security import (
     PayloadTooLargeError,
     SSRFSecurityError,
@@ -609,11 +609,8 @@ class GitHubRepoService:
         fetched = self.fetch_file_content(owner, repo, commit_sha, file_path)
         content = fetched.content
 
-        # Resolve relative package imports (e.g., `from .compat import ...` -> `from requests.compat import ...`)
-        clean_repo_pkg = re.sub(r"[^\w]", "", repo)
-        if clean_repo_pkg:
-            content = re.sub(r"from\s+\.(\w+)", rf"from {clean_repo_pkg}.\1", content)
-            content = re.sub(r"from\s+\.\s+import", rf"from {clean_repo_pkg} import", content)
+        # Resolve relative package imports matching repository hierarchy
+        content = resolve_relative_package_imports(content, file_path=file_path, repo=repo)
 
         # Sanitize filename components for local destination path
         clean_owner = re.sub(r"[^\w\-]", "_", owner)
@@ -628,6 +625,35 @@ class GitHubRepoService:
 
         # Write file with source content
         dest_file.write_text(content, encoding="utf-8")
+
+        # Scan for sibling package dependencies and auto-fetch companion files
+        try:
+            tree = ast.parse(fetched.content)
+            sibling_names = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    if node.level and node.level > 0 and node.module:
+                        parts = node.module.split(".")
+                        sibling_names.add(parts[0])
+            parent_dir = Path(file_path).parent
+            for sib in sibling_names:
+                sib_path = f"{parent_dir}/{sib}.py" if str(parent_dir) != "." else f"{sib}.py"
+                try:
+                    sib_fetched = self.fetch_file_content(owner, repo, commit_sha, sib_path)
+                    if sib_fetched and sib_fetched.content:
+                        clean_sib_content = resolve_relative_package_imports(sib_fetched.content, file_path=sib_path, repo=repo)
+                        sib_flat = re.sub(r"[^\w\-\.]", "_", sib_fetched.path)
+                        if not sib_flat.endswith(".py"):
+                            sib_flat += ".py"
+                        sib_dest = out_path / f"github_{clean_owner}_{clean_repo}_{sib_flat}"
+                        sib_dest.write_text(clean_sib_content, encoding="utf-8")
+                        direct_sib = out_path / f"{sib}.py"
+                        if not direct_sib.exists():
+                            direct_sib.write_text(clean_sib_content, encoding="utf-8")
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
         # Perform AST inspection using TargetManagerAgent
         supervisor = TargetManagerAgent()

@@ -182,6 +182,49 @@ def normalize_github_url(url: str) -> str:
     return meta["normalized_url"]
 
 
+def resolve_relative_package_imports(content: str, file_path: str, repo: str) -> str:
+    """
+    Semantically resolves Python relative package imports (e.g. `from .compat import ...`,
+    `from ..globals import current_app`, `from .provider import ...`) into canonical fully-qualified
+    imports matching the repository package hierarchy.
+    """
+    clean_repo_pkg = re.sub(r"[^\w]", "", repo)
+    parts = [p for p in file_path.replace("\\", "/").split("/") if p]
+    if parts and parts[0] in ("src", "lib", "python"):
+        parts = parts[1:]
+
+    # Exclude filename to determine package hierarchy
+    pkg_parts = parts[:-1] if parts else []
+    if not pkg_parts and clean_repo_pkg:
+        pkg_parts = [clean_repo_pkg]
+
+    def replacer(match: re.Match[str]) -> str:
+        leading_spaces = match.group(1)
+        dots = match.group(2)
+        subpath = match.group(3) or ""
+        rest = match.group(4)
+
+        num_dots = len(dots)
+        cutoff = num_dots - 1
+        if cutoff <= 0:
+            target_parts = list(pkg_parts)
+        elif cutoff < len(pkg_parts):
+            target_parts = pkg_parts[:-cutoff]
+        else:
+            target_parts = [pkg_parts[0]] if pkg_parts else [clean_repo_pkg]
+
+        base_pkg = ".".join(target_parts) if target_parts else clean_repo_pkg
+        if subpath:
+            resolved_module = f"{base_pkg}.{subpath}" if base_pkg else subpath
+        else:
+            resolved_module = base_pkg
+
+        return f"{leading_spaces}from {resolved_module} import{rest}"
+
+    pattern = re.compile(r"^([ \t]*)from[ \t]+(\.+)([a-zA-Z0-9_.]*)[ \t]+import([ \t]+.*)$", re.MULTILINE)
+    return pattern.sub(replacer, content)
+
+
 def fetch_github_source_with_meta(
     github_url: str,
     output_dir: str = "samples",
@@ -236,11 +279,8 @@ def fetch_github_source_with_meta(
     except Exception as exc:
         raise RuntimeError(f"Network error fetching GitHub file: {exc}") from exc
 
-    # Resolve relative package imports (e.g. `from .compat import ...` -> `from requests.compat import ...`)
-    clean_repo_pkg = re.sub(r"[^\w]", "", repo)
-    if clean_repo_pkg:
-        content = re.sub(r"from\s+\.(\w+)", rf"from {clean_repo_pkg}.\1", content)
-        content = re.sub(r"from\s+\.\s+import", rf"from {clean_repo_pkg} import", content)
+    # Resolve relative package imports matching repository hierarchy
+    content = resolve_relative_package_imports(content, file_path=file_path, repo=repo)
 
     # Validate AST
     try:

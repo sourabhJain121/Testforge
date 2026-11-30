@@ -1329,6 +1329,11 @@ def ingest_github(payload: GithubIngestPayload):
     try:
         saved_path, analysis = supervisor.ingest_github(meta_url["normalized_url"], output_dir=str(SAMPLES_DIR))
         meta = getattr(analysis, "github_metadata", {})
+        try:
+            dep_bundle = resolve_target_dependencies(str(saved_path), analysis.source_code)
+            dep_dict = dep_bundle.to_dict()
+        except Exception:
+            dep_dict = {"companion_count": 0, "companion_files": [], "resolved_symbols": []}
 
         return {
             "status": "success",
@@ -1344,6 +1349,7 @@ def ingest_github(payload: GithubIngestPayload):
             "line_count": analysis.line_count,
             "dependencies": getattr(analysis, "dependencies", []),
             "source_code": analysis.source_code,
+            "resolved_dependencies": dep_dict,
             "metadata": {
                 "source_github_url": meta.get("source_github_url", meta_url["normalized_url"]),
                 "raw_github_url": meta.get("raw_github_url", meta_url["raw_url"]),
@@ -1435,6 +1441,11 @@ def ingest_github_repo_file(payload: GithubRepoIngestFilePayload):
             output_dir=str(SAMPLES_DIR)
         )
         meta = getattr(analysis, "github_metadata", {})
+        try:
+            dep_bundle = resolve_target_dependencies(str(saved_path), analysis.source_code)
+            dep_dict = dep_bundle.to_dict()
+        except Exception:
+            dep_dict = {"companion_count": 0, "companion_files": [], "resolved_symbols": []}
 
         return {
             "status": "success",
@@ -1450,6 +1461,7 @@ def ingest_github_repo_file(payload: GithubRepoIngestFilePayload):
             "line_count": analysis.line_count,
             "dependencies": getattr(analysis, "dependencies", []),
             "source_code": analysis.source_code,
+            "resolved_dependencies": dep_dict,
             "metadata": {
                 "source_github_url": meta.get("source_github_url", ""),
                 "raw_github_url": meta.get("raw_github_url", ""),

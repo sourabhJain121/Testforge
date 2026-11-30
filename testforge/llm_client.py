@@ -432,7 +432,7 @@ class HybridLLMClient:
                             self.local_url,
                             json=payload,
                             headers={"Content-Type": "application/json"},
-                            timeout=(3.0, 25.0)
+                            timeout=(2.0, 8.0)
                         )
                         if resp.status_code == 200:
                             data = resp.json()

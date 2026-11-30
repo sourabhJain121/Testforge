@@ -252,3 +252,46 @@ def test_hardening_pipeline_on_models(tmp_path):
     exported = orch.export_hardened_suite(output_path=temp_output_file)
     assert Path(temp_output_file).exists()
     assert len(exported) > 0
+
+
+def test_resolve_relative_package_imports_multi_dot_and_subpackages():
+    """
+    Verifies that resolve_relative_package_imports correctly resolves:
+    1. Single-dot relative imports within a subpackage (e.g. from .provider -> from flask.json.provider)
+    2. Multi-dot relative imports across parent packages (e.g. from ..globals -> from flask.globals)
+    3. Multi-dot bare imports (e.g. from .. import config -> from flask import config)
+    4. Top-level relative imports in flat packages (e.g. from .compat -> from requests.compat)
+    """
+    from testforge.ingestion import resolve_relative_package_imports
+
+    code = """
+from ..globals import current_app
+from .provider import _default
+from ..wrappers import Response
+from . import tag
+from .. import config
+"""
+    resolved = resolve_relative_package_imports(code, "src/flask/json/__init__.py", "flask")
+    assert "from flask.globals import current_app" in resolved
+    assert "from flask.json.provider import _default" in resolved
+    assert "from flask.wrappers import Response" in resolved
+    assert "from flask.json import tag" in resolved
+    assert "from flask import config" in resolved
+
+    # Test nested package in sansio
+    code_sansio = """
+from .scaffold import Scaffold
+from ..ctx import RequestContext
+from ..json.provider import DefaultJSONProvider
+"""
+    resolved_sansio = resolve_relative_package_imports(code_sansio, "src/flask/sansio/app.py", "flask")
+    assert "from flask.sansio.scaffold import Scaffold" in resolved_sansio
+    assert "from flask.ctx import RequestContext" in resolved_sansio
+    assert "from flask.json.provider import DefaultJSONProvider" in resolved_sansio
+
+    # Test requests flat package
+    code_req = "from .compat import Morsel\nfrom . import utils\n"
+    resolved_req = resolve_relative_package_imports(code_req, "src/requests/cookies.py", "requests")
+    assert "from requests.compat import Morsel" in resolved_req
+    assert "from requests import utils" in resolved_req
+

@@ -1900,6 +1900,28 @@ class IntelligentASTSynthesizer:
                             result.total_test_count += 1
                             result.meaningful_assertions_count += 2
 
+                # Discover module-level sequences (ast.List, ast.Tuple, ast.Set)
+                elif isinstance(val_node, (ast.List, ast.Tuple, ast.Set)):
+                    for seq_var in target_names:
+                        if seq_var.startswith("__"):
+                            continue
+                        seq_val = ref_executor.env.get(seq_var)
+                        if isinstance(seq_val, (list, tuple, set)) and len(repr(seq_val)) < 500:
+                            clean_sname = seq_var.lstrip("_") or "seq"
+                            lines = [
+                                f"def test_module_sequence_{clean_sname}():",
+                                "    import target",
+                                f"    assert hasattr(target, {repr(seq_var)})",
+                                f"    s = getattr(target, {repr(seq_var)})",
+                                f"    assert isinstance(s, {type(seq_val).__name__})",
+                                f"    assert len(s) == {len(seq_val)}",
+                            ]
+                            if isinstance(seq_val, (list, tuple, set)) and seq_val:
+                                lines.append(f"    assert s == {repr(seq_val)}")
+                            tests.append("\n".join(lines))
+                            result.total_test_count += 1
+                            result.meaningful_assertions_count += 3
+
         # 2. Discover module-level lookup objects or custom instances with __getitem__ or attribute lookups
         for node in tree.body:
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
@@ -1913,9 +1935,25 @@ class IntelligentASTSynthesizer:
 
                 if isinstance(node.value, ast.Call):
                     for obj_name in target_names:
+                        if obj_name.startswith("__"):
+                            continue
                         obj_inst = ref_executor.env.get(obj_name)
                         if obj_inst is not None and type(obj_inst) not in (int, float, str, bool, list, set, dict, tuple):
                             sample_checks: List[str] = []
+                            type_name = type(obj_inst).__name__
+                            sample_checks.append(f"    assert type(obj).__name__ == {repr(type_name)}")
+
+                            # Extract public primitive attributes (e.g. signal.name, config values, etc.)
+                            for attr in dir(obj_inst):
+                                if not attr.startswith("_"):
+                                    try:
+                                        val = getattr(obj_inst, attr)
+                                        if isinstance(val, (str, int, float, bool)) and len(repr(val)) < 80:
+                                            sample_checks.append(f"    assert getattr(obj, {repr(attr)}) == {repr(val)}")
+                                        elif callable(val):
+                                            sample_checks.append(f"    assert callable(getattr(obj, {repr(attr)}))")
+                                    except Exception:
+                                        pass
                             for env_k, env_v in ref_executor.env.items():
                                 if isinstance(env_v, dict) and not env_k.startswith("__"):
                                     for code_val, titles in list(env_v.items())[:10]:
