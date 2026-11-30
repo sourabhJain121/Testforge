@@ -176,6 +176,17 @@ def parse_github_repo_url(url: str) -> Dict[str, Any]:
                 f"URL contains unexpected characters or UI artifacts ('{bad_token}'): {repr(cleaned)}"
             )
 
+    # Support flexible formats: owner/repo shorthand, github.com/owner/repo, http://
+    if not cleaned.startswith("http://") and not cleaned.startswith("https://"):
+        if cleaned.startswith("github.com/"):
+            cleaned = "https://" + cleaned
+        elif "/" in cleaned:
+            cleaned = f"https://github.com/{cleaned}"
+        else:
+            cleaned = f"https://github.com/{cleaned}"
+    elif cleaned.startswith("http://"):
+        cleaned = "https://" + cleaned[7:]
+
     parsed = urllib.parse.urlparse(cleaned)
 
     if parsed.scheme.lower() != "https":
@@ -209,17 +220,17 @@ def parse_github_repo_url(url: str) -> Dict[str, Any]:
     if not re.match(coord_pattern, repo):
         raise ValueError(f"Invalid repository name coordinate: '{repo}'.")
 
-    # Optional ref / tree extraction
+    # Optional ref / tree / blob extraction
     ref: Optional[str] = None
     subpath: Optional[str] = None
 
-    if len(parts) >= 4 and parts[2] == "tree":
+    if len(parts) >= 4 and parts[2] in ("tree", "blob"):
         ref = parts[3]
         if len(parts) > 4:
             subpath = "/".join(parts[4:])
-    elif len(parts) == 3 and parts[2] == "tree":
-        # Missing branch name after /tree/
-        raise ValueError("GitHub URL contains '/tree/' without a branch or ref name.")
+    elif len(parts) == 3 and parts[2] in ("tree", "blob"):
+        # Missing branch name after /tree/ or /blob/
+        raise ValueError(f"GitHub URL contains '/{parts[2]}/' without a branch or ref name.")
 
     normalized_repo_url = f"https://github.com/{owner}/{repo}"
 

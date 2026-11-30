@@ -295,3 +295,36 @@ from ..json.provider import DefaultJSONProvider
     assert "from requests.compat import Morsel" in resolved_req
     assert "from requests import utils" in resolved_req
 
+
+def test_github_repo_url_parsing_and_informative_error_guards():
+    """
+    Verifies that GitHub repository parsing supports owner/repo shorthand, full URLs,
+    and trailing slashes, and that ingestion explicitly guides users when a repo URL
+    is passed to the single-file ingestion endpoint.
+    """
+    from testforge.github_service import parse_github_repo_url
+    import pytest
+
+    # 1. Shorthand format
+    info1 = parse_github_repo_url("pallets/flask")
+    assert info1["owner"] == "pallets"
+    assert info1["repo"] == "flask"
+    assert info1["normalized_repo_url"] == "https://github.com/pallets/flask"
+
+    # 2. Hostname prefix without scheme
+    info2 = parse_github_repo_url("github.com/pallets/flask")
+    assert info2["owner"] == "pallets"
+    assert info2["repo"] == "flask"
+
+    # 3. Full URL with trailing slash
+    info3 = parse_github_repo_url("https://github.com/pallets/flask/")
+    assert info3["owner"] == "pallets"
+    assert info3["repo"] == "flask"
+
+    # 4. Ingestion informative error for repository URL
+    with pytest.raises(ValueError) as exc_info:
+        parse_and_normalize_github_url("https://github.com/pallets/flask")
+    assert "is a GitHub repository URL, not a direct Python file URL" in str(exc_info.value)
+    assert "Repository Explorer" in str(exc_info.value)
+
+

@@ -108,6 +108,12 @@ def parse_and_normalize_github_url(url: str) -> Dict[str, Any]:
     if hostname == "github.com":
         # Expected: /<owner>/<repo>/blob/<ref>/<file path...> or .../raw/...
         if len(parts) < 5:
+            if len(parts) == 2:
+                raise ValueError(
+                    f"'{cleaned}' is a GitHub repository URL, not a direct Python file URL. "
+                    f"To ingest from repository '{parts[0]}/{parts[1]}', please use the 'Repository Explorer' tab "
+                    f"or specify a target Python file: https://github.com/{parts[0]}/{parts[1]}/blob/main/<path/to/file.py>"
+                )
             raise ValueError(
                 f"Invalid GitHub URL path '/{path}'. "
                 "Expected format: https://github.com/<owner>/<repo>/blob/<branch>/<path.py>"

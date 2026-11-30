@@ -771,6 +771,7 @@
               <!-- Quick sample buttons -->
               <div class="quick-prompts">
                 <span class="quick-prompt-label">Try Real Repository Files:</span>
+                <button class="prompt-chip" data-url="https://github.com/pallets/flask/blob/main/src/flask/signals.py">flask/signals.py</button>
                 <button class="prompt-chip" data-url="https://github.com/psf/requests/blob/main/src/requests/models.py">requests/models.py</button>
                 <button class="prompt-chip" data-url="https://github.com/psf/requests/blob/main/src/requests/cookies.py">requests/cookies.py</button>
                 <button class="prompt-chip" data-url="https://github.com/psf/requests/blob/main/src/requests/status_codes.py">requests/status_codes.py</button>
@@ -789,18 +790,19 @@
             <div id="subtab-pane-repo-tree" class="subtab-pane hidden">
               <div class="form-group">
                 <label for="github-repo-url-input">GitHub Repository URL:</label>
-                <input type="text" id="github-repo-url-input" class="form-control" placeholder="https://github.com/sourabhJain121/Testforge">
+                <input type="text" id="github-repo-url-input" class="form-control" placeholder="e.g. pallets/flask or https://github.com/pallets/flask">
                 <p class="form-hint">Enter any public repo URL or owner/repo format.</p>
               </div>
 
               <div class="form-group">
                 <label for="github-repo-ref-input">Branch, Tag, or Commit SHA (Optional):</label>
-                <input type="text" id="github-repo-ref-input" class="form-control" placeholder="main (defaults to repository HEAD)">
+                <input type="text" id="github-repo-ref-input" class="form-control" placeholder="e.g. main (defaults to repository HEAD)">
               </div>
 
               <!-- Quick repo prompts -->
               <div class="quick-prompts">
                 <span class="quick-prompt-label">Explore Sample Repositories:</span>
+                <button class="prompt-chip repo-chip" data-repo="https://github.com/pallets/flask">pallets/flask</button>
                 <button class="prompt-chip repo-chip" data-repo="https://github.com/sourabhJain121/Testforge">sourabhJain121/Testforge</button>
                 <button class="prompt-chip repo-chip" data-repo="https://github.com/psf/requests">psf/requests</button>
                 <button class="prompt-chip repo-chip" data-repo="https://github.com/pallets/click">pallets/click</button>

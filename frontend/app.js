@@ -2241,6 +2241,10 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       if (repo && dom.githubRepoUrlInput) {
         dom.githubRepoUrlInput.value = repo;
+        if (dom.githubRepoRefInput) dom.githubRepoRefInput.value = '';
+        if (dom.btnDiscoverRepo) {
+          dom.btnDiscoverRepo.click();
+        }
       }
     });
   });
@@ -2372,6 +2376,10 @@ document.addEventListener('DOMContentLoaded', () => {
       dom.subtabBtnRepoTree.classList.remove('active');
       dom.subtabPaneFileUrl.classList.remove('hidden');
       dom.subtabPaneRepoTree.classList.add('hidden');
+      if (dom.modeCEmptyState && dom.modeCEmptyState.classList.contains('error')) {
+        dom.modeCEmptyState.className = 'info-callout';
+        dom.modeCEmptyState.innerHTML = '<p class="text-muted">Select a Python file from GitHub to inspect its AST and target it for test hardening.</p>';
+      }
     });
 
     dom.subtabBtnRepoTree.addEventListener('click', () => {
@@ -2379,6 +2387,10 @@ document.addEventListener('DOMContentLoaded', () => {
       dom.subtabBtnFileUrl.classList.remove('active');
       dom.subtabPaneRepoTree.classList.remove('hidden');
       dom.subtabPaneFileUrl.classList.add('hidden');
+      if (dom.modeCEmptyState && dom.modeCEmptyState.classList.contains('error')) {
+        dom.modeCEmptyState.className = 'info-callout';
+        dom.modeCEmptyState.innerHTML = '<p class="text-muted">Explore public repositories and select any Python module to begin autonomous hardening.</p>';
+      }
     });
   }
 
@@ -2388,6 +2400,19 @@ document.addEventListener('DOMContentLoaded', () => {
       const rawUrl = dom.githubUrlInput.value.trim();
       if (!rawUrl) {
         showToast('Please enter a GitHub file URL', 'warning');
+        return;
+      }
+
+      // Proactively detect repository URLs entered in Single File input
+      const cleanUrl = rawUrl.replace(/^https?:\/\//, '').replace(/^github\.com\//, '').replace(/\/$/, '');
+      const urlParts = cleanUrl.split('/');
+      const isRepo = (urlParts.length === 2 && !urlParts[1].includes('.') && !cleanUrl.includes('/blob/') && !cleanUrl.includes('/raw/'));
+      if (isRepo) {
+        showToast(`Repository URL detected! Exploring files in ${cleanUrl}...`, 'info');
+        if (dom.subtabBtnRepoTree) dom.subtabBtnRepoTree.click();
+        if (dom.githubRepoUrlInput) dom.githubRepoUrlInput.value = rawUrl;
+        if (dom.githubRepoRefInput) dom.githubRepoRefInput.value = '';
+        if (dom.btnDiscoverRepo) dom.btnDiscoverRepo.click();
         return;
       }
 
@@ -2502,11 +2527,21 @@ document.addEventListener('DOMContentLoaded', () => {
   // Repo discovery button
   if (dom.btnDiscoverRepo) {
     dom.btnDiscoverRepo.addEventListener('click', async () => {
-      const repoUrl = dom.githubRepoUrlInput.value.trim();
-      const ref = dom.githubRepoRefInput.value.trim() || undefined;
+      let repoUrl = dom.githubRepoUrlInput ? dom.githubRepoUrlInput.value.trim() : '';
+      let ref = (dom.githubRepoRefInput ? dom.githubRepoRefInput.value.trim() : '') || undefined;
+
+      // Automatically recover if user accidentally pasted a repo URL into the ref/branch input
+      if (ref && (ref.startsWith('http://') || ref.startsWith('https://') || ref.includes('github.com') || (ref.includes('/') && ref.split('/').length === 2 && !ref.includes(' ')))) {
+        // If repoUrl was empty or default placeholder, promote ref to repoUrl
+        repoUrl = ref;
+        ref = undefined;
+        if (dom.githubRepoUrlInput) dom.githubRepoUrlInput.value = repoUrl;
+        if (dom.githubRepoRefInput) dom.githubRepoRefInput.value = '';
+      }
 
       if (!repoUrl) {
-        showToast('Please enter a GitHub repository URL or owner/repo', 'warning');
+        showToast('Please enter a GitHub repository URL or owner/repo (e.g. pallets/flask)', 'warning');
+        if (dom.githubRepoUrlInput) dom.githubRepoUrlInput.focus();
         return;
       }
 
